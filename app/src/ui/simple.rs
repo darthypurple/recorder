@@ -159,7 +159,7 @@ pub fn set_advanced(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(ADVANCED), on));
 }
 
-/// Wordmark: "LD Recording's" in white, double-struck when a font allows.
+/// Wordmark: "Hug UI" in white, double-struck when a font allows.
 fn logo(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let p = ui.painter_at(rect);
@@ -169,11 +169,11 @@ fn logo(ui: &mut egui::Ui) {
     let (font, lead_text, rest_text) = if theme::has_logo_font() {
         (
             FontId::new(34.0, egui::FontFamily::Name(theme::LOGO_FAMILY.into())),
-            "𝕃𝔻 ",
-            "ℝ𝕖𝕔𝕠𝕣𝕕𝕚𝕟𝕘'𝕤",
+            "ℍ𝕦𝕘 ",
+            "𝕌𝕀",
         )
     } else {
-        (FontId::proportional(32.0), "LD ", "Recording's")
+        (FontId::proportional(32.0), "Hug ", "UI")
     };
     let lead = p.layout_no_wrap(lead_text.into(), font.clone(), Color32::WHITE);
     let rest = p.layout_no_wrap(rest_text.into(), font, grey);
@@ -186,7 +186,7 @@ fn logo(ui: &mut egui::Ui) {
     // Dark see-through pill behind the wordmark so it reads on any background.
     let pill = ink.translate(vec2(left, top)).expand2(vec2(20.0, 12.0));
     p.rect_filled(pill, 12, theme::glass());
-    // The font ships one weight here; a slight double draw gives "LD" more weight.
+    // The font ships one weight here; a slight double draw gives "Hug" more weight.
     for dx in [0.0, 0.8] {
         p.galley(egui::pos2(left + dx, top), lead.clone(), Color32::WHITE);
     }
@@ -439,7 +439,7 @@ impl RecorderApp {
             Stroke::new(1.0, Color32::from_white_alpha(22)),
         );
         ui.add_space(16.0);
-        ui.label(RichText::new("LD").size(20.0).strong().color(Color32::WHITE));
+        ui.label(RichText::new("Hug").size(20.0).strong().color(Color32::WHITE));
         ui.add_space(16.0);
         let page = self.simple.page;
         let rec_dot = self.status.recording.is_some().then_some(theme::DANGER);

@@ -203,7 +203,7 @@ impl ReplayBufferSettings {
 
 impl Default for ReplayBufferSettings {
     fn default() -> Self {
-        Self { enabled: false, max_seconds: 30, directory: None }
+        Self { enabled: true, max_seconds: 120, directory: None }
     }
 }
 

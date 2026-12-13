@@ -69,7 +69,51 @@ fn write_gif(bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(dst, bytes)
 }
 
+/// What the background looks like at a glance, remembered between runs so
+/// the first frames after start-up use its colours instead of the night sky.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Look {
+    hue: Option<f32>,
+    /// Average colour of the top and bottom halves of the first frame.
+    top: [u8; 3],
+    bottom: [u8; 3],
+}
+
+/// The bundled beach GIF's look, for the very first start.
+const BEACH_LOOK: Look = Look { hue: Some(BEACH_HUE), top: BEACH_TOP, bottom: BEACH_BOTTOM };
+const BEACH_HUE: f32 = 0.559;
+const BEACH_TOP: [u8; 3] = [140, 222, 254];
+const BEACH_BOTTOM: [u8; 3] = [86, 221, 252];
+
+const LOOK: &str = "backdrop_look";
+
+fn saved_look(ctx: &egui::Context) -> Option<Look> {
+    ctx.data_mut(|d| d.get_persisted::<Look>(egui::Id::unique(LOOK)))
+}
+
+fn save_look(ctx: &egui::Context, look: Look) {
+    ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(LOOK), look));
+}
+
+fn look_of(rgba: &[u8], w: usize) -> Look {
+    let half = rgba.len() / 2 / (w * 4) * (w * 4);
+    let avg = |px: &[u8]| {
+        let mut sum = [0u64; 3];
+        let mut n = 0u64;
+        for p in px.as_chunks::<4>().0.iter().step_by(7) {
+            for i in 0..3 {
+                sum[i] += p[i] as u64;
+            }
+            n += 1;
+        }
+        sum.map(|s| (s / n.max(1)) as u8)
+    };
+    Look { hue: main_hue(rgba), top: avg(&rgba[..half]), bottom: avg(&rgba[half..]) }
+}
+
 struct Decoded {
+    /// True for the quick single-frame preview sent before the full decode.
+    preview: bool,
     hue: Option<f32>,
     w: usize,
     h: usize,
@@ -114,12 +158,18 @@ impl Backdrop {
                 }
             }
             if path.exists() {
-                let (tx, rx) = crossbeam_channel::bounded(1);
+                let (tx, rx) = crossbeam_channel::bounded(2);
                 let ctx2 = ctx.clone();
                 std::thread::Builder::new()
                     .name("backdrop-gif".into())
                     .spawn(move || {
-                        let _ = tx.send(decode(&path));
+                        // First frame only, quickly, so the background shows
+                        // at once; then every frame, upscaled.
+                        if let Ok(first) = decode(&path, true) {
+                            let _ = tx.send(Ok(first));
+                            ctx2.request_repaint();
+                        }
+                        let _ = tx.send(decode(&path, false));
                         ctx2.request_repaint();
                     })
                     .ok();
@@ -128,9 +178,14 @@ impl Backdrop {
         }
         if let Some(rx) = &self.loading {
             if let Ok(res) = rx.try_recv() {
-                self.loading = None;
+                if !matches!(&res, Ok(d) if d.preview) {
+                    self.loading = None;
+                }
                 match res {
                     Ok(d) => {
+                        if d.preview {
+                            save_look(ctx, look_of(&d.frames[0], d.w));
+                        }
                         self.palette = d.hue.map(super::theme::Palette::from_hue);
                         self.size = egui::vec2(d.w as f32, d.h as f32);
                         self.frame_time = d.frame_time;
@@ -155,6 +210,22 @@ impl Backdrop {
             }
         }
         if self.frames.is_empty() {
+            // Still decoding: paint the GIF's remembered colours rather than
+            // flashing the night sky and its purple theme.
+            let look = saved_look(ctx).or_else(|| is_default().then_some(BEACH_LOOK));
+            if let (Some(_), Some(look)) = (&self.loading, look) {
+                self.palette = look.hue.map(super::theme::Palette::from_hue);
+                let [t, b] = [look.top, look.bottom].map(|c| Color32::from_rgb(c[0], c[1], c[2]));
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(rect.left_top(), t);
+                mesh.colored_vertex(rect.right_top(), t);
+                mesh.colored_vertex(rect.right_bottom(), b);
+                mesh.colored_vertex(rect.left_bottom(), b);
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                painter.add(mesh);
+                return true;
+            }
             return false;
         }
 
@@ -220,7 +291,7 @@ fn parse_stream(log: &str) -> Option<(u32, u32, f32)> {
     Some((w, h, fps.filter(|f| *f > 0.0).unwrap_or(25.0)))
 }
 
-fn decode(path: &Path) -> Result<Decoded, String> {
+fn decode(path: &Path, preview: bool) -> Result<Decoded, String> {
     let probe = ffmpeg()
         .args(["-hide_banner", "-nostdin", "-i"])
         .arg(path)
@@ -228,12 +299,20 @@ fn decode(path: &Path) -> Result<Decoded, String> {
         .map_err(|e| format!("could not run ffmpeg: {e}"))?;
     let (sw, sh, fps) = parse_stream(&String::from_utf8_lossy(&probe.stderr))
         .ok_or("ffmpeg could not read the GIF")?;
-    let frames_n = count_frames(path).unwrap_or(100).max(1) as f32;
-    let (w, h) = target_size(sw, sh, frames_n);
-    let out = ffmpeg()
-        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
-        .arg(path)
-        .args(["-vf", &upscale_filter(sw, w, h), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+    let (w, h) = if preview {
+        (sw as usize, sh as usize)
+    } else {
+        target_size(sw, sh, count_frames(path).unwrap_or(100).max(1) as f32)
+    };
+    let mut cmd = ffmpeg();
+    cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(path);
+    if preview {
+        cmd.args(["-frames:v", "1"]);
+    } else {
+        cmd.args(["-vf", &upscale_filter(sw, w, h)]);
+    }
+    let out = cmd
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .output()
         .map_err(|e| format!("could not run ffmpeg: {e}"))?;
     let len = w * h * 4;
@@ -242,7 +321,7 @@ fn decode(path: &Path) -> Result<Decoded, String> {
         return Err("the GIF has no frames".into());
     }
     let hue = main_hue(&frames[0]);
-    Ok(Decoded { hue, w, h, frame_time: 1.0 / fps, frames })
+    Ok(Decoded { preview, hue, w, h, frame_time: 1.0 / fps, frames })
 }
 
 /// The most common clearly-coloured hue (0..1) in an RGBA frame, weighting
@@ -327,7 +406,31 @@ fn count_frames(path: &Path) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{main_hue, parse_stream, target_size, upscale_filter};
+    use super::{
+        decode, look_of, main_hue, parse_stream, target_size, upscale_filter, BEACH_BOTTOM, BEACH_HUE, BEACH_TOP,
+        BUNDLED,
+    };
+
+    /// The start-up colours for the bundled beach must match the GIF.
+    /// Needs ffmpeg; skipped without it.
+    #[test]
+    fn bundled_beach_look_matches() {
+        let dir = std::env::temp_dir().join(format!("recorder-beach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("beach.gif");
+        std::fs::write(&path, BUNDLED).unwrap();
+        let Ok(d) = decode(&path, true) else {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        };
+        let look = look_of(&d.frames[0], d.w);
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("hue {:?} top {:?} bottom {:?}", look.hue, look.top, look.bottom);
+        assert_eq!((d.w, d.h), (500, 281));
+        assert!((look.hue.unwrap() - BEACH_HUE).abs() < 0.01);
+        let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3);
+        assert!(close(look.top, BEACH_TOP) && close(look.bottom, BEACH_BOTTOM));
+    }
 
     #[test]
     fn finds_the_main_hue() {

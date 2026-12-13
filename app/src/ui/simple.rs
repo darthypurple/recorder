@@ -159,12 +159,11 @@ pub fn set_advanced(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(ADVANCED), on));
 }
 
-/// Wordmark: "ℍ𝕦𝕘 𝕌𝕀" in white double-struck letters. It ships as a picture
-/// (rendered at 4x from Cambria Math) so it looks the same on every system.
-fn logo(ui: &mut egui::Ui) {
+/// Wordmark: "ℍ𝕦𝕘 𝕌𝕀" in white double-struck letters, fitted inside `rect`.
+/// It ships as a picture (rendered at 4x from Cambria Math) so it looks the
+/// same on every system.
+fn logo_in(ui: &mut egui::Ui, rect: Rect) {
     const PNG: &[u8] = include_bytes!("../../assets/brand/hug-ui-logo.png");
-    const SCALE: f32 = 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
     let ctx = ui.ctx().clone();
     let id = egui::Id::unique("hug_ui_logo_texture");
     let tex = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(id)).unwrap_or_else(|| {
@@ -183,20 +182,33 @@ fn logo(ui: &mut egui::Ui) {
         ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
         tex
     });
-    let p = ui.painter_at(rect);
+    let p = ui.painter();
     let Some(tex) = tex else {
         p.text(rect.center(), egui::Align2::CENTER_CENTER, "Hug UI", FontId::proportional(32.0), Color32::WHITE);
         return;
     };
-    let size = tex.resolution_vec2() / SCALE;
-    let img = Rect::from_center_size(rect.center(), size);
-    // Dark see-through pill behind the wordmark so it reads on any background.
-    p.rect_filled(img.expand2(vec2(20.0, 12.0)), 12, theme::glass());
-    p.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    let img = tex.resolution_vec2();
+    let scale = (rect.width() / img.x).min(rect.height() / img.y);
+    let r = Rect::from_center_size(rect.center(), img * scale);
+    p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
-/// A rounded, outlined box with a centred title.
+thread_local! {
+    /// Set while drawing inside a Record-page box, which paints its own
+    /// background: cards then skip theirs.
+    static BARE_GROUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn group(ui: &mut egui::Ui, width: f32, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    if BARE_GROUPS.get() {
+        ui.set_width(width);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(title).strong());
+            ui.add_space(4.0);
+            add(ui);
+        });
+        return;
+    }
     egui::Frame::new()
         .fill(theme::glass())
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -576,125 +588,140 @@ impl RecorderApp {
     }
 
     fn record_page(&mut self, ui: &mut egui::Ui) {
+        // The boxes are laid out on a page at least this big; smaller
+        // windows scroll instead of piling the boxes on top of each other.
+        const MIN_PAGE: egui::Vec2 = vec2(1200.0, 800.0);
+        let avail = ui.max_rect().size();
+        let size = vec2(avail.x.max(MIN_PAGE.x), avail.y.max(MIN_PAGE.y));
+        egui::ScrollArea::both()
+            .id_salt("record_page_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (page, _) = ui.allocate_exact_size(size, Sense::hover());
+                self.record_boxes(ui, page);
+            });
+    }
+
+    fn record_boxes(&mut self, ui: &mut egui::Ui, page: Rect) {
+        use super::bubbles::{self, Bubble};
         let mic = self.simple_audio_source(true);
         let game = self.simple_audio_source(false);
+        let ctx = ui.ctx().clone();
+        let mut layout = bubbles::load(&ctx);
+        let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
 
-        // On wide windows the volume box sits in its own column on the right;
-        // on narrow ones it stays in the centred stack below the devices.
-        const SIDE_W: f32 = 360.0;
-        let area = ui.max_rect();
-        let side = area.width() >= 1000.0;
-        let main_rect = if side {
-            let right = egui::Rect::from_min_max(
-                egui::pos2(area.right() - SIDE_W, area.top() + 64.0),
-                area.max,
-            );
-            let mut col = ui.new_child(
+        for b in Bubble::ALL {
+            let rect = layout.rect(b, page);
+            if b.framed() {
+                ui.painter().rect(rect, 12, theme::glass(), stroke, egui::StrokeKind::Inside);
+            }
+            let pad = match b {
+                Bubble::Logo => vec2(12.0, 6.0),
+                Bubble::Preview => vec2(8.0, 8.0),
+                Bubble::Record => vec2(0.0, 0.0),
+                _ => vec2(12.0, 10.0),
+            };
+            let mut inner = rect.shrink2(pad);
+            if b == Bubble::Record {
+                // Room for the grab bar; the other boxes have it over their title.
+                inner.min.y = rect.top() + bubbles::GRAB_BAR + 4.0;
+            }
+            let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt("simple_side")
-                    .max_rect(right.shrink2(vec2(12.0, 8.0)))
+                    .id_salt(("bubble", b))
+                    .max_rect(inner)
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
-            let w = col.available_width();
-            egui::ScrollArea::vertical()
-                .id_salt("simple_side_scroll")
-                .show(&mut col, |col| {
-                    group(col, w, "Recording volume", |ui| {
-                        ui.columns(2, |c| {
-                            self.simple_volume(&mut c[0], "Mic", mic);
-                            self.simple_volume(&mut c[1], "Game", game);
-                        });
-                    });
-                    col.add_space(12.0);
-                    self.simple_replay_card(col, w);
-                    col.add_space(12.0);
-                    self.simple_audio_sources_card(col, w);
-                });
-            egui::Rect::from_min_max(area.min, egui::pos2(right.left(), area.bottom()))
-        } else {
-            area
-        };
-        let mut main = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("simple_main_area")
-                .max_rect(main_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-        );
-        egui::ScrollArea::vertical()
-            .id_salt("simple_main")
-            .auto_shrink([false, false])
-            .show(&mut main, |ui| {
-                let full = ui.available_width();
-                // Controls stay in a narrow column; the preview gets most of the width.
-                let width = full.min(560.0);
-                ui.vertical_centered(|ui| {
-                    logo(ui);
-                    ui.add_space(6.0);
-
-                    // Preview at 16:9, framed like a bubble.
-                    let w = (full - 80.0).clamp(320.0, 860.0);
-                    egui::Frame::new()
-                        .fill(theme::glass())
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(10)
-                        .inner_margin(8)
-                        .show(ui, |ui| {
-                            ui.allocate_ui(vec2(w, w * 9.0 / 16.0), |ui| {
-                                ui.set_min_size(vec2(w, w * 9.0 / 16.0));
-                                // View-only: no dragging, right-click Hide or
-                                // Delete key here, since sources aren't shown.
-                                let tex = self.program_tex.as_ref().map(|t| t.id());
-                                self.canvas(ui, tex, false);
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let w = inner.width();
+            BARE_GROUPS.set(true);
+            match b {
+                Bubble::Logo => logo_in(&mut child, inner),
+                Bubble::Preview => {
+                    // Largest 16:9 picture that fits, centred.
+                    let size = if inner.width() / inner.height() > 16.0 / 9.0 {
+                        vec2(inner.height() * 16.0 / 9.0, inner.height())
+                    } else {
+                        vec2(inner.width(), inner.width() * 9.0 / 16.0)
+                    };
+                    let pic = Rect::from_center_size(inner.center(), size);
+                    let mut pv = child.new_child(egui::UiBuilder::new().id_salt("preview_pic").max_rect(pic));
+                    // View-only: no dragging, right-click Hide or Delete key
+                    // here, since sources aren't shown.
+                    let tex = self.program_tex.as_ref().map(|t| t.id());
+                    self.canvas(&mut pv, tex, false);
+                    let notice = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 60.0), inner.max);
+                    let mut nv = child.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("preview_notice")
+                            .max_rect(notice)
+                            .layout(egui::Layout::bottom_up(egui::Align::Center)),
+                    );
+                    self.simple_hidden_notice(&mut nv);
+                }
+                _ => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("bubble_scroll", b))
+                        .auto_shrink([false, false])
+                        .show(&mut child, |ui| {
+                            ui.set_width(w);
+                            ui.vertical_centered(|ui| match b {
+                                Bubble::Devices => {
+                                    self.simple_video_picker(ui);
+                                    ui.add_space(4.0);
+                                    self.simple_device(ui, "Microphone", mic);
+                                    ui.add_space(4.0);
+                                    self.simple_device(ui, "Game audio", game);
+                                }
+                                Bubble::Record => {
+                                    self.simple_record_button(ui);
+                                    ui.add_space(10.0);
+                                    centered_row(ui, 210.0, |ui| {
+                                        if ui.button("📷 Screenshot").clicked() {
+                                            self.engine.send(Command::Screenshot);
+                                        }
+                                        if ui.button("View clips").clicked() {
+                                            self.simple.page = Page::Clips;
+                                        }
+                                    });
+                                }
+                                Bubble::Volume => group(ui, w, "Recording volume", |ui| {
+                                    ui.columns(2, |c| {
+                                        self.simple_volume(&mut c[0], "Mic", mic);
+                                        self.simple_volume(&mut c[1], "Game", game);
+                                    });
+                                }),
+                                Bubble::Replay => self.simple_replay_card(ui, w),
+                                Bubble::Sources => self.simple_audio_sources_card(ui, w),
+                                Bubble::Logo | Bubble::Preview => {}
                             });
                         });
-                    self.simple_hidden_notice(ui);
-                    ui.add_space(10.0);
+                }
+            }
+            BARE_GROUPS.set(false);
+            if bubbles::finish(ui, page, &mut layout, b) {
+                bubbles::save(&ctx, &layout);
+            }
+        }
+        self.reset_layout_button(ui, page, layout.is_default());
+    }
 
-                    egui::Frame::new()
-                        .fill(theme::glass())
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(16, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(width.min(420.0) - 32.0);
-                            ui.vertical_centered(|ui| {
-                                self.simple_video_picker(ui);
-                                ui.add_space(4.0);
-                                self.simple_device(ui, "Microphone", mic);
-                                ui.add_space(4.0);
-                                self.simple_device(ui, "Game audio", game);
-                            });
-                        });
-                    ui.add_space(10.0);
-
-                    if !side {
-                        group(ui, width.min(360.0), "Recording volume", |ui| {
-                            ui.columns(2, |c| {
-                                self.simple_volume(&mut c[0], "Mic", mic);
-                                self.simple_volume(&mut c[1], "Game", game);
-                            });
-                        });
-                        ui.add_space(12.0);
-                        self.simple_replay_card(ui, width.min(360.0));
-                        ui.add_space(12.0);
-                        self.simple_audio_sources_card(ui, width.min(360.0));
-                        ui.add_space(4.0);
-                    }
-                    ui.add_space(10.0);
-
-                    self.simple_record_button(ui);
-                    ui.add_space(10.0);
-
-                    centered_row(ui, 210.0, |ui| {
-                        if ui.button("📷 Screenshot").clicked() {
-                            self.engine.send(Command::Screenshot);
-                        }
-                        if ui.button("View clips").clicked() {
-                            self.simple.page = Page::Clips;
-                        }
-                    });
-                    ui.add_space(12.0);
-                });
+    /// Once a box has been moved or resized, a small "Reset layout" button
+    /// in the page corner puts everything back.
+    fn reset_layout_button(&mut self, ui: &mut egui::Ui, page: Rect, is_default: bool) {
+        if is_default {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        egui::Area::new(egui::Id::unique("reset_layout_button"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(page.left_top() + vec2(10.0, 10.0))
+            .show(&ctx, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                let b = egui::Button::new(RichText::new("Reset layout").size(12.5)).fill(theme::glass());
+                if ui.add(b).on_hover_text("Put every box back where it started").clicked() {
+                    super::bubbles::save(&ctx, &Default::default());
+                }
             });
     }
 

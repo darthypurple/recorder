@@ -4,8 +4,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use recorder_core::{AudioBuffer, AudioFormat, Container, EncoderSettings, VideoFrame, VideoSettings};
-use recorder_output::{Output, OutputConfig, OutputTarget, ReplayBuffer};
+use recorder_core::{AudioBuffer, AudioFormat, Container, EncoderSettings, VideoEncoder, VideoFrame, VideoSettings};
+use recorder_output::{best_encoder, encoder_works, Output, OutputConfig, OutputTarget, ReplayBuffer};
 
 const W: u32 = 320;
 const H: u32 = 240;
@@ -310,4 +310,13 @@ fn replay_buffer_keeps_all_tracks() {
         assert!((tracks[0].2 - tracks[1].2).abs() < 0.2, "{tracks:?}");
     }
     rb.stop().unwrap();
+}
+
+#[test]
+fn picks_a_working_default_encoder() {
+    // x264 always works; whatever best_encoder picks must actually encode.
+    assert!(encoder_works(VideoEncoder::X264));
+    let best = best_encoder();
+    eprintln!("best encoder here: {best:?}");
+    assert!(encoder_works(best));
 }

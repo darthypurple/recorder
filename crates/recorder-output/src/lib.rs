@@ -223,6 +223,52 @@ fn resolve_codec(enc: VideoEncoder) -> Result<&'static str> {
     args::resolve_codec(enc, cfg!(windows), ffmpeg_has)
 }
 
+/// GPU encoders worth trying for the default, best first. On Windows the VAAPI
+/// entry maps to Intel QuickSync or AMD AMF (see `resolve_codec`).
+const GPU_ENCODERS: [VideoEncoder; 2] = [VideoEncoder::NvencH264, VideoEncoder::VaapiH264];
+
+/// Whether `enc` really encodes on this machine: a short test encode through
+/// the same arguments a recording uses, not just "ffmpeg was built with it"
+/// (NVENC is compiled into most ffmpeg builds whether or not there is an
+/// NVIDIA GPU).
+pub fn encoder_works(enc: VideoEncoder) -> bool {
+    let Ok(codec) = resolve_codec(enc) else { return false };
+    if !ffmpeg_has(codec) {
+        return false;
+    }
+    let settings = EncoderSettings { encoder: enc, ..EncoderSettings::default() };
+    let mut cmd = pipeline::ffmpeg_command();
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .args(args::pre_input_args(codec))
+        .args(["-f", "lavfi", "-i", "color=c=black:s=320x240:r=30", "-frames:v", "10"])
+        .args(args::video_args(&settings, codec, 30, Purpose::Record))
+        .args(["-f", "null", "-"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// The encoder new installs default to: the first GPU encoder that works
+/// here (so recording barely affects games), else x264 on the CPU.
+pub fn best_encoder() -> VideoEncoder {
+    GPU_ENCODERS.into_iter().find(|e| encoder_works(*e)).unwrap_or(VideoEncoder::X264)
+}
+
 /// Whether ffmpeg lists the encoder (probed once). For hardware encoders this means
 /// "compiled in", not necessarily "usable on this GPU". On Windows the VAAPI entries
 /// report Intel QSV / AMD AMF availability, which they map to.

@@ -6,6 +6,7 @@ use recorder_core::{Container, EncoderSettings, RateControl, Settings, Theme, Vi
 use super::hotkeys::{pressed_combos, HotkeyAction};
 use super::widgets::device_combo;
 use super::{theme, RecorderApp};
+use crate::engine::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -190,20 +191,27 @@ impl RecorderApp {
         // Music settings are owned by the MusicService.
         draft.music = self.music.settings();
         draft.last_collection = self.settings.last_collection.clone();
-        let active = self.status.any_output_active();
+        // A file or stream in progress can't switch format; the replay buffer
+        // can, by restarting it (its buffered footage is in the old format).
+        let format_changed = draft.video != self.settings.video || draft.audio != self.settings.audio;
+        let busy = self.status.recording.is_some() || self.status.streaming.is_some();
+        let restart_replay = format_changed && !busy && self.status.replay_active;
         let mut ok = true;
-        if active && (draft.video != self.settings.video || draft.audio != self.settings.audio) {
+        if format_changed && busy {
             draft.video = self.settings.video.clone();
             draft.audio = self.settings.audio;
             dlg.draft.video = draft.video.clone();
             dlg.draft.audio = draft.audio;
             dlg.message = Some(
-                "Video/audio format can't change while recording, streaming or the replay buffer is active."
+                "Video/audio format can't change while recording or streaming. Stop first, then apply."
                     .into(),
             );
             ok = false;
         } else {
             dlg.message = None;
+        }
+        if restart_replay {
+            self.engine.send(Command::StopReplayBuffer);
         }
         if draft.video.output_width % 2 == 1 {
             draft.video.output_width += 1;
@@ -212,6 +220,14 @@ impl RecorderApp {
             draft.video.output_height += 1;
         }
         self.apply_settings(draft);
+        if restart_replay {
+            // Commands run in order, so this starts with the new settings.
+            self.engine.send(Command::StartReplayBuffer);
+            self.toast(
+                crate::engine::EventLevel::Info,
+                "Instant Replay restarted for the new video/audio format",
+            );
+        }
         ok
     }
 
@@ -608,10 +624,43 @@ fn replay_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
                 .suffix(" s"),
         );
     });
+    ui.add_space(6.0);
+    let recording_dir = dlg.draft.recording.directory.clone();
+    let r = &mut dlg.draft.replay_buffer;
+    ui.horizontal(|ui| {
+        ui.label("Save replays to");
+        let shown = match &r.directory {
+            Some(d) => d.display().to_string(),
+            None => format!("{} (recording folder)", recording_dir.display()),
+        };
+        ui.label(RichText::new(shown).monospace());
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Browse…").clicked() {
+            if let Some(p) = pick_replay_folder(r.directory.as_ref().unwrap_or(&recording_dir)) {
+                r.directory = Some(p);
+            }
+        }
+        if ui
+            .add_enabled(r.directory.is_some(), egui::Button::new("Use recording folder"))
+            .clicked()
+        {
+            r.directory = None;
+        }
+    });
     ui.label(
-        RichText::new("The replay buffer keeps the last N seconds in memory; \"Save Replay\" writes them to the recording folder using the recording encoder settings.")
+        RichText::new("The replay buffer keeps the last N seconds in memory; \"Save Replay\" writes them to this folder using the recording encoder settings. Saved replays show up under Clips.")
             .weak(),
     );
+}
+
+/// Folder picker for saved replays, starting in `start` when it exists.
+pub(super) fn pick_replay_folder(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title("Save instant replays to");
+    if start.is_dir() {
+        d = d.set_directory(start);
+    }
+    d.pick_folder()
 }
 
 fn video_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {

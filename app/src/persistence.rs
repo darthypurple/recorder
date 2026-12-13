@@ -79,13 +79,23 @@ pub fn load_settings() -> (Settings, bool) {
                 (default_settings(), false)
             }
         },
-        Err(_) => (default_settings(), true),
+        Err(_) => (first_run_settings(), true),
     }
 }
 
 pub fn default_settings() -> Settings {
     let mut s = Settings::default();
     s.recording.directory = default_video_dir();
+    s
+}
+
+/// Settings for a first launch: the defaults (1080p60, Instant Replay on for
+/// 120 s, one track per audio source) plus the best encoder this machine
+/// has, so recording costs games as little as possible.
+pub fn first_run_settings() -> Settings {
+    let mut s = default_settings();
+    s.recording.encoder.encoder = recorder_output::best_encoder();
+    log::info!("first run: recording with {}", s.recording.encoder.encoder.label());
     s
 }
 

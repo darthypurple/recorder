@@ -42,8 +42,30 @@ pub(crate) fn start(
     ThreadedSource::spawn("portal", false, move |ctx| {
         if let Err(e) = run(&ctx, id, target, show_cursor) {
             log::error!("portal screen capture failed: {e:#}");
+            choices()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, "Nothing shared (the prompt was cancelled or failed)".to_owned());
         }
     })
+}
+
+/// One runtime for all portal work, alive for the whole process. ashpd shares
+/// a single D-Bus connection whose background tasks run on the runtime that
+/// first created it; a per-capture runtime killed that connection when the
+/// previous capture stopped, so a re-opened share prompt never got its answer.
+fn runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    if let Some(rt) = RT.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("portal-rt")
+        .enable_all()
+        .build()
+        .context("creating tokio runtime")?;
+    Ok(RT.get_or_init(|| rt))
 }
 
 fn run(
@@ -52,11 +74,7 @@ fn run(
     target: PortalTarget,
     show_cursor: bool,
 ) -> anyhow::Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .context("creating tokio runtime")?;
+    let rt = runtime()?;
 
     let stop_ctx = ctx.clone();
     let opened = rt.block_on(async move {

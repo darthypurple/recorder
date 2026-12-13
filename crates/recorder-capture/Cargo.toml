@@ -8,3 +8,16 @@ license.workspace = true
 recorder-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
+parking_lot.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ab_glyph = "0.2"
+fontdb = "0.24"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14", features = ["randr", "xfixes"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+pipewire = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+xcap = "0.10"

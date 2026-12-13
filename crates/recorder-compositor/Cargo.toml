@@ -1,5 +1,6 @@
 [package]
 name = "recorder-compositor"
+description = "CPU scene compositor for Recorder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,3 +9,5 @@ license.workspace = true
 recorder-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
+rayon = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }

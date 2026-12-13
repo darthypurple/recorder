@@ -8,3 +8,8 @@ license.workspace = true
 recorder-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
+cpal = "0.18.2"
+ringbuf = "0.6.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+serde_json.workspace = true

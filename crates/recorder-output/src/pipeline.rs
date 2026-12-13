@@ -1,0 +1,504 @@
+//! One ffmpeg encoder process fed by two writer threads.
+//!
+//! * Video: raw RGBA frames on ffmpeg's stdin.
+//! * Audio: interleaved f32le over a localhost TCP connection (`-i tcp://127.0.0.1:PORT`).
+//!   This works identically on Linux and Windows. ffmpeg connects as a client; the
+//!   connection is queued in the listen backlog so ffmpeg never blocks waiting for us,
+//!   and our audio writer thread accepts it whenever it gets there.
+//!
+//! `push_*` never block: they `try_send` into bounded channels. Video frames that don't
+//! fit are dropped (and counted); the video writer re-times by PTS and repeats the
+//! previous frame to fill gaps so output stays constant-frame-rate and in sync with
+//! audio. Audio that doesn't fit is replaced by an equal amount of silence.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use parking_lot::Mutex;
+use recorder_core::{AudioBuffer, AudioFormat, VideoFrame, VideoSettings};
+
+use crate::OutputStats;
+
+const VIDEO_QUEUE: usize = 8;
+/// ~5 s of 10 ms mixer buffers.
+const AUDIO_QUEUE: usize = 500;
+const STDERR_LINES: usize = 40;
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Build a `Command` for ffmpeg (no console window on Windows).
+pub(crate) fn ffmpeg_command() -> Command {
+    let bin = std::env::var_os("RECORDER_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+struct VideoMsg {
+    data: Arc<Vec<u8>>,
+    pts: Duration,
+}
+
+#[derive(Default)]
+struct Progress {
+    bytes: u64,
+    bitrate_kbps: f64,
+    encoded_frames: u64,
+}
+
+#[derive(Default)]
+struct PauseState {
+    paused: bool,
+    resync: bool,
+    last_pts: Option<Duration>,
+    /// Total time removed from the timeline by pauses.
+    offset: Duration,
+}
+
+struct Shared {
+    fps: u32,
+    width: u32,
+    height: u32,
+    pushed: AtomicU64,
+    dropped: AtomicU64,
+    written: AtomicU64,
+    pending_silence: AtomicU64,
+    stopping: AtomicBool,
+    pause: Mutex<PauseState>,
+    progress: Mutex<Progress>,
+    stderr: Mutex<VecDeque<String>>,
+    error: Mutex<Option<String>>,
+    exit: Mutex<Option<ExitStatus>>,
+}
+
+impl Shared {
+    fn stderr_tail(&self) -> String {
+        let lines = self.stderr.lock();
+        let n = lines.len();
+        lines.iter().skip(n.saturating_sub(12)).cloned().collect::<Vec<_>>().join("\n")
+    }
+    fn set_error(&self, msg: String) {
+        let mut e = self.error.lock();
+        if e.is_none() {
+            log::error!("{msg}");
+            *e = Some(msg);
+        }
+    }
+}
+
+pub(crate) struct Pipeline {
+    shared: Arc<Shared>,
+    child: Arc<Mutex<Child>>,
+    video_tx: Option<Sender<VideoMsg>>,
+    audio_tx: Option<Sender<Vec<f32>>>,
+    audio_format: AudioFormat,
+    threads: Vec<JoinHandle<()>>,
+    finished: bool,
+}
+
+impl Pipeline {
+    /// Spawn ffmpeg. `build_args(audio_url)` returns the complete argument list.
+    pub(crate) fn spawn(
+        video: &VideoSettings,
+        audio: AudioFormat,
+        build_args: impl FnOnce(&str) -> Vec<String>,
+    ) -> Result<Self> {
+        if video.output_width == 0 || video.output_height == 0 || video.fps == 0 {
+            bail!("invalid video settings {}x{}@{}", video.output_width, video.output_height, video.fps);
+        }
+        if audio.channels == 0 || audio.sample_rate == 0 {
+            bail!("invalid audio format {audio:?}");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").context("binding audio socket")?;
+        let port = listener.local_addr()?.port();
+        let args = build_args(&format!("tcp://127.0.0.1:{port}"));
+        log::info!("starting ffmpeg {}", args.join(" "));
+
+        let mut child = ffmpeg_command()
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to start ffmpeg (is it installed and on PATH?)")?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+
+        let shared = Arc::new(Shared {
+            fps: video.fps,
+            width: video.output_width,
+            height: video.output_height,
+            pushed: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            written: AtomicU64::new(0),
+            pending_silence: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            pause: Mutex::new(PauseState::default()),
+            progress: Mutex::new(Progress::default()),
+            stderr: Mutex::new(VecDeque::new()),
+            error: Mutex::new(None),
+            exit: Mutex::new(None),
+        });
+        let child = Arc::new(Mutex::new(child));
+        let (video_tx, video_rx) = bounded(VIDEO_QUEUE);
+        let (audio_tx, audio_rx) = bounded(AUDIO_QUEUE);
+
+        let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new().name(format!("ffmpeg-{name}")).spawn(f).expect("spawn thread")
+        };
+        let mut threads = Vec::new();
+        {
+            let s = shared.clone();
+            threads.push(spawn("video", Box::new(move || video_writer(s, stdin, video_rx))));
+        }
+        {
+            let s = shared.clone();
+            threads.push(spawn("audio", Box::new(move || audio_writer(s, listener, audio_rx))));
+        }
+        {
+            let s = shared.clone();
+            threads.push(spawn("progress", Box::new(move || progress_reader(s, stdout))));
+        }
+        {
+            let s = shared.clone();
+            threads.push(spawn("stderr", Box::new(move || stderr_reader(s, stderr))));
+        }
+        {
+            let s = shared.clone();
+            let c = child.clone();
+            threads.push(spawn("watch", Box::new(move || watcher(s, c))));
+        }
+
+        Ok(Self {
+            shared,
+            child,
+            video_tx: Some(video_tx),
+            audio_tx: Some(audio_tx),
+            audio_format: audio,
+            threads,
+            finished: false,
+        })
+    }
+
+    pub(crate) fn push_video(&self, frame: &VideoFrame) {
+        let Some(tx) = &self.video_tx else { return };
+        let s = &self.shared;
+        if frame.width != s.width || frame.height != s.height || frame.data.len() != (s.width * s.height * 4) as usize {
+            log::warn!(
+                "output: dropping {}x{} frame, encoder expects {}x{}",
+                frame.width,
+                frame.height,
+                s.width,
+                s.height
+            );
+            s.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let pts = {
+            let mut p = s.pause.lock();
+            if p.paused {
+                return;
+            }
+            if p.resync {
+                p.resync = false;
+                if let Some(last) = p.last_pts {
+                    let frame_dur = Duration::from_secs_f64(1.0 / s.fps as f64);
+                    p.offset += frame.pts.saturating_sub(last).saturating_sub(frame_dur);
+                }
+            }
+            p.last_pts = Some(frame.pts);
+            frame.pts.saturating_sub(p.offset)
+        };
+        s.pushed.fetch_add(1, Ordering::Relaxed);
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
+            tx.try_send(VideoMsg { data: frame.data.clone(), pts })
+        {
+            s.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn push_audio(&self, buf: &AudioBuffer) {
+        let Some(tx) = &self.audio_tx else { return };
+        if self.shared.pause.lock().paused || buf.samples.is_empty() {
+            return;
+        }
+        if buf.format != self.audio_format {
+            log::warn!("output: audio format {:?} != {:?}, dropping", buf.format, self.audio_format);
+            return;
+        }
+        if let Err(TrySendError::Full(v)) = tx.try_send(buf.samples.clone()) {
+            // Keep the timeline intact: the writer inserts the same amount of silence.
+            self.shared.pending_silence.fetch_add(v.len() as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn pause(&self, paused: bool) {
+        let mut p = self.shared.pause.lock();
+        if p.paused && !paused {
+            p.resync = true;
+        }
+        p.paused = paused;
+    }
+
+    pub(crate) fn stats(&self) -> OutputStats {
+        let s = &self.shared;
+        let written = s.written.load(Ordering::Relaxed);
+        let prog = s.progress.lock();
+        let mut error = s.error.lock().clone();
+        if error.is_none() {
+            if let Some(st) = *s.exit.lock() {
+                if !s.stopping.load(Ordering::Relaxed) {
+                    error = Some(format!("ffmpeg exited ({st})"));
+                }
+            }
+        }
+        OutputStats {
+            duration: Duration::from_secs_f64(written as f64 / s.fps as f64),
+            frames: written.max(prog.encoded_frames),
+            dropped: s.dropped.load(Ordering::Relaxed),
+            bitrate_kbps: prog.bitrate_kbps,
+            bytes: prog.bytes,
+            error,
+            stderr_tail: s.stderr_tail(),
+        }
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.shared.exit.lock().is_none()
+    }
+
+    /// Close inputs, wait for ffmpeg (killing it after a timeout), join threads.
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        // Dropping the senders lets the writers drain their queues and close the pipes,
+        // which makes ffmpeg see EOF and finalize the file.
+        self.video_tx = None;
+        self.audio_tx = None;
+
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        let mut killed = false;
+        while self.shared.exit.lock().is_none() {
+            if Instant::now() > deadline {
+                log::warn!("ffmpeg did not exit within {STOP_TIMEOUT:?}; killing it");
+                let _ = self.child.lock().kill();
+                killed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        let status = *self.shared.exit.lock();
+        let tail = self.shared.stderr_tail();
+        if killed {
+            bail!("ffmpeg had to be killed after {STOP_TIMEOUT:?}\n{tail}");
+        }
+        match status {
+            Some(st) if st.success() => Ok(()),
+            Some(st) => Err(anyhow!("ffmpeg failed ({st})\n{tail}")),
+            None => Err(anyhow!("ffmpeg exit status unknown\n{tail}")),
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        if let Err(e) = self.finish() {
+            log::warn!("output dropped without stop(): {e:#}");
+        }
+    }
+}
+
+fn video_writer(s: Arc<Shared>, mut stdin: ChildStdin, rx: Receiver<VideoMsg>) {
+    let fps = s.fps as f64;
+    let frame_dur = Duration::from_secs_f64(1.0 / fps);
+    let max_gap = (s.fps as u64) * 2; // don't fill gaps longer than 2 s with repeats
+    let mut base: Option<Duration> = None;
+    let mut written: u64 = 0;
+    let mut last: Option<Arc<Vec<u8>>> = None;
+
+    for msg in rx.iter() {
+        let b = *base.get_or_insert(msg.pts);
+        let target = (msg.pts.saturating_sub(b).as_secs_f64() * fps).round() as u64;
+        if target < written {
+            continue; // early / duplicate frame
+        }
+        let mut gap = target - written;
+        if gap > max_gap {
+            // Long stall (e.g. engine hiccup): re-anchor instead of emitting seconds of repeats.
+            base = Some(msg.pts.saturating_sub(frame_dur * written as u32));
+            gap = 0;
+        }
+        let fill = last.clone().unwrap_or_else(|| msg.data.clone());
+        let mut ok = true;
+        for _ in 0..gap {
+            ok = stdin.write_all(&fill).is_ok();
+            if !ok {
+                break;
+            }
+        }
+        ok = ok && stdin.write_all(&msg.data).is_ok();
+        if !ok {
+            if !s.stopping.load(Ordering::Relaxed) {
+                log::warn!("ffmpeg video pipe closed");
+            }
+            break;
+        }
+        written += gap + 1;
+        s.written.store(written, Ordering::Relaxed);
+        last = Some(msg.data);
+    }
+    drop(stdin);
+}
+
+fn accept_with_timeout(s: &Shared, listener: &TcpListener) -> Option<TcpStream> {
+    if listener.set_nonblocking(true).is_err() {
+        return listener.accept().ok().map(|(c, _)| c);
+    }
+    let deadline = Instant::now() + ACCEPT_TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok((c, _)) => {
+                let _ = c.set_nonblocking(false);
+                let _ = c.set_nodelay(true);
+                return Some(c);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if s.exit.lock().is_some() || Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                log::warn!("audio socket accept failed: {e}");
+                return None;
+            }
+        }
+    }
+}
+
+fn audio_writer(s: Arc<Shared>, listener: TcpListener, rx: Receiver<Vec<f32>>) {
+    let Some(mut conn) = accept_with_timeout(&s, &listener) else {
+        if s.exit.lock().is_none() {
+            s.set_error("ffmpeg never connected to the audio input".into());
+        }
+        return;
+    };
+    drop(listener);
+    let mut bytes: Vec<u8> = Vec::new();
+    for samples in rx.iter() {
+        bytes.clear();
+        let silence = s.pending_silence.swap(0, Ordering::Relaxed) as usize;
+        bytes.resize(silence * 4, 0);
+        bytes.reserve(samples.len() * 4);
+        for v in &samples {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        if conn.write_all(&bytes).is_err() {
+            if !s.stopping.load(Ordering::Relaxed) {
+                log::warn!("ffmpeg audio socket closed");
+            }
+            break;
+        }
+    }
+    let _ = conn.flush();
+    let _ = conn.shutdown(std::net::Shutdown::Write);
+}
+
+fn parse_bitrate(v: &str) -> Option<f64> {
+    v.trim().trim_end_matches("kbits/s").trim().parse().ok()
+}
+
+fn progress_reader(s: Arc<Shared>, stdout: impl Read) {
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let mut p = s.progress.lock();
+        match k.trim() {
+            "total_size" => p.bytes = v.trim().parse().unwrap_or(p.bytes),
+            "bitrate" => {
+                if let Some(b) = parse_bitrate(v) {
+                    p.bitrate_kbps = b;
+                }
+            }
+            "frame" => p.encoded_frames = v.trim().parse().unwrap_or(p.encoded_frames),
+            _ => {}
+        }
+    }
+}
+
+fn stderr_reader(s: Arc<Shared>, stderr: impl Read) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                log::debug!("ffmpeg: {line}");
+                let mut l = s.stderr.lock();
+                if l.len() >= STDERR_LINES {
+                    l.pop_front();
+                }
+                l.push_back(line);
+            }
+        }
+    }
+}
+
+fn watcher(s: Arc<Shared>, child: Arc<Mutex<Child>>) {
+    loop {
+        let res = child.lock().try_wait();
+        match res {
+            Ok(Some(st)) => {
+                *s.exit.lock() = Some(st);
+                if !s.stopping.load(Ordering::SeqCst) {
+                    // Give the stderr reader a moment to collect the final message.
+                    std::thread::sleep(Duration::from_millis(100));
+                    s.set_error(format!("ffmpeg exited unexpectedly ({st}): {}", s.stderr_tail()));
+                }
+                return;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                s.set_error(format!("waiting for ffmpeg failed: {e}"));
+                let _ = child.lock().kill();
+                *s.exit.lock() = child.lock().wait().ok();
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bitrate_parse() {
+        assert_eq!(super::parse_bitrate("1234.5kbits/s"), Some(1234.5));
+        assert_eq!(super::parse_bitrate("N/A"), None);
+    }
+}

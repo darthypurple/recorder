@@ -1,1 +1,252 @@
-//! TODO
+//! Recording, streaming and replay-buffer outputs for Recorder.
+//!
+//! Every output drives an `ffmpeg` subprocess (no ffmpeg bindings): raw RGBA video is
+//! written to ffmpeg's stdin and interleaved f32le audio is sent over a localhost TCP
+//! socket, so the same code works on Linux and Windows. `ffmpeg` (or `ffmpeg.exe`) must be
+//! on `PATH`; set `RECORDER_FFMPEG` to override the binary.
+//!
+//! The engine is expected to deliver constant-frame-rate video (`push_video` once per
+//! tick) and continuous audio (`push_audio` from the mixer). Frames are re-timed by their
+//! PTS: if frames get dropped because the encoder falls behind, the previous frame is
+//! repeated so audio and video stay in sync.
+
+mod args;
+mod pipeline;
+mod replay;
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::Result;
+use recorder_core::{
+    AudioBuffer, AudioFormat, Container, EncoderSettings, RecordingSettings, VideoEncoder, VideoFrame,
+    VideoSettings,
+};
+
+use args::Purpose;
+use pipeline::Pipeline;
+pub use replay::ReplayBuffer;
+
+/// Where an [`Output`] writes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    /// A file; the muxer is chosen from [`OutputConfig::container`].
+    File(PathBuf),
+    /// A full stream URL. For RTMP services this is `server + "/" + stream_key`
+    /// (see [`stream_services`]; the app combines them). `rtmp(s)://` is muxed as FLV,
+    /// anything else (e.g. `srt://`) as MPEG-TS.
+    Stream { url: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct OutputConfig {
+    pub target: OutputTarget,
+    /// Ignored for streams.
+    pub container: Container,
+    pub encoder: EncoderSettings,
+    /// `output_width × output_height @ fps` is what `push_video` must deliver.
+    pub video: VideoSettings,
+    pub audio: AudioFormat,
+}
+
+/// Live statistics of an output.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputStats {
+    /// Media time written so far (excludes paused time).
+    pub duration: Duration,
+    /// Video frames delivered to the encoder (including repeats that fill gaps).
+    pub frames: u64,
+    /// Video frames dropped because the encoder could not keep up (or had the wrong size).
+    pub dropped: u64,
+    /// Output bitrate reported by ffmpeg.
+    pub bitrate_kbps: f64,
+    /// Bytes written by ffmpeg.
+    pub bytes: u64,
+    /// Set when ffmpeg died unexpectedly (e.g. stream disconnected); includes its last messages.
+    pub error: Option<String>,
+    /// Last lines ffmpeg printed to stderr (warnings/errors), newline separated.
+    pub stderr_tail: String,
+}
+
+/// One running ffmpeg encoder (recording or stream).
+pub struct Output {
+    pipe: Pipeline,
+}
+
+impl Output {
+    pub fn start(cfg: OutputConfig) -> Result<Output> {
+        let codec = resolve_codec(cfg.encoder.encoder)?;
+        let (purpose, muxer, dest) = match &cfg.target {
+            OutputTarget::File(path) => {
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                (Purpose::Record, args::file_muxer_args(cfg.container, codec), path.to_string_lossy().into_owned())
+            }
+            OutputTarget::Stream { url } => {
+                if url.trim().is_empty() {
+                    anyhow::bail!("stream URL is empty");
+                }
+                (Purpose::Stream, args::stream_muxer_args(url), url.clone())
+            }
+        };
+        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, |audio_url| {
+            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_url);
+            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose));
+            a.extend(args::audio_args(&cfg.encoder));
+            a.extend(muxer);
+            a.push(dest);
+            a
+        })?;
+        Ok(Output { pipe })
+    }
+
+    /// Queue a frame (must be `output_width × output_height`). Never blocks; drops when behind.
+    pub fn push_video(&self, frame: &VideoFrame) {
+        self.pipe.push_video(frame);
+    }
+
+    /// Queue audio in the configured format. Never blocks.
+    pub fn push_audio(&self, buf: &AudioBuffer) {
+        self.pipe.push_audio(buf);
+    }
+
+    /// While paused, pushes are discarded and the paused interval is cut from the output.
+    pub fn pause(&self, paused: bool) {
+        self.pipe.pause(paused);
+    }
+
+    pub fn stats(&self) -> OutputStats {
+        self.pipe.stats()
+    }
+
+    /// Flush queued data, let ffmpeg finalize the file and wait for it (killed after 15 s).
+    /// Returns an error containing ffmpeg's last messages if it failed.
+    pub fn stop(mut self) -> Result<()> {
+        self.pipe.finish()
+    }
+}
+
+/// Expand `settings.filename_format` (strftime) into a full path in `settings.directory`
+/// with the container's extension. Creates the directory and never returns an existing
+/// file: " (2)", " (3)", ... is appended on collision.
+pub fn recording_path(settings: &RecordingSettings) -> PathBuf {
+    use std::fmt::Write;
+    let now = chrono::Local::now();
+    let mut name = String::new();
+    let fmt = if settings.filename_format.trim().is_empty() { "%Y-%m-%d %H-%M-%S" } else { &settings.filename_format };
+    if write!(name, "{}", now.format(fmt)).is_err() {
+        name.clear();
+        let _ = write!(name, "{}", now.format("%Y-%m-%d %H-%M-%S"));
+    }
+    let name: String = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
+        .collect();
+    let name = if name.trim().is_empty() { "recording".to_string() } else { name.trim().to_string() };
+    let ext = settings.container.extension();
+    let _ = std::fs::create_dir_all(&settings.directory);
+    let mut path = settings.directory.join(format!("{name}.{ext}"));
+    let mut n = 2;
+    while path.exists() {
+        path = settings.directory.join(format!("{name} ({n}).{ext}"));
+        n += 1;
+    }
+    path
+}
+
+/// Built-in streaming services as `(name, server)`. The stream URL is
+/// `server + "/" + stream_key` (the app combines them). "Custom" has an empty server.
+pub fn stream_services() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("Twitch", "rtmp://live.twitch.tv/app"),
+        ("YouTube", "rtmp://a.rtmp.youtube.com/live2"),
+        ("Kick", "rtmps://fa723fc1b171.global-contribute.live-video.net/app"),
+        ("Facebook", "rtmps://live-api-s.facebook.com:443/rtmp"),
+        ("Custom", ""),
+    ]
+}
+
+fn ffmpeg_encoders() -> &'static [String] {
+    static ENCODERS: OnceLock<Vec<String>> = OnceLock::new();
+    ENCODERS.get_or_init(|| {
+        let out = match pipeline::ffmpeg_command().args(["-hide_banner", "-encoders"]).output() {
+            Ok(o) => o,
+            Err(e) => {
+                log::warn!("could not run ffmpeg -encoders: {e}");
+                return Vec::new();
+            }
+        };
+        parse_encoders(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
+fn parse_encoders(text: &str) -> Vec<String> {
+    text.lines()
+        .skip_while(|l| !l.trim_start().starts_with("---"))
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+fn ffmpeg_has(codec: &str) -> bool {
+    ffmpeg_encoders().iter().any(|e| e == codec)
+}
+
+fn resolve_codec(enc: VideoEncoder) -> Result<&'static str> {
+    args::resolve_codec(enc, cfg!(windows), ffmpeg_has)
+}
+
+/// Whether ffmpeg lists the encoder (probed once). For hardware encoders this means
+/// "compiled in", not necessarily "usable on this GPU". On Windows the VAAPI entries
+/// report Intel QSV / AMD AMF availability, which they map to.
+pub fn encoder_available(enc: VideoEncoder) -> bool {
+    resolve_codec(enc).map(ffmpeg_has).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_encoder_list() {
+        let txt = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n A....D aac   AAC\n";
+        assert_eq!(parse_encoders(txt), ["libx264", "aac"]);
+    }
+
+    #[test]
+    fn services() {
+        let s = stream_services();
+        assert_eq!(s[0], ("Twitch", "rtmp://live.twitch.tv/app"));
+        assert!(s.iter().any(|(n, u)| *n == "Custom" && u.is_empty()));
+    }
+
+    #[test]
+    fn recording_path_expands_and_dedups() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = RecordingSettings {
+            directory: dir.path().join("sub"),
+            container: Container::Mp4,
+            filename_format: "rec %Y".into(),
+            encoder: EncoderSettings::default(),
+        };
+        let p = recording_path(&settings);
+        let year = chrono::Local::now().format("%Y").to_string();
+        assert_eq!(p, dir.path().join("sub").join(format!("rec {year}.mp4")));
+        assert!(dir.path().join("sub").is_dir());
+        std::fs::write(&p, b"x").unwrap();
+        let p2 = recording_path(&settings);
+        assert_eq!(p2, dir.path().join("sub").join(format!("rec {year} (2).mp4")));
+
+        // Invalid strftime falls back instead of panicking; separators are sanitized.
+        let bad = RecordingSettings { filename_format: "%Q %D".into(), ..settings };
+        let p3 = recording_path(&bad);
+        assert_eq!(p3.parent().unwrap(), dir.path().join("sub"));
+    }
+
+    #[test]
+    fn x264_is_available() {
+        assert!(encoder_available(VideoEncoder::X264));
+    }
+}

@@ -1,5 +1,6 @@
 [package]
 name = "recorder-music"
+description = "Now-playing integration (Spotify Web API, MPRIS on Linux, SMTC on Windows) for Recorder"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,3 +9,20 @@ license.workspace = true
 recorder-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+ureq = { version = "2", default-features = false, features = ["tls"] }
+tiny_http = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+ab_glyph = "0.2"
+fontdb = "0.23"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Media_Control", "Foundation", "Foundation_Collections", "Storage_Streams"] }

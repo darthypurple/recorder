@@ -648,8 +648,8 @@ impl RecorderApp {
                         .show(ui, |ui| {
                             ui.set_width(width.min(420.0) - 32.0);
                             ui.vertical_centered(|ui| {
-                                self.simple_color_row(ui);
-                                ui.add_space(6.0);
+                                self.simple_video_picker(ui);
+                                ui.add_space(4.0);
                                 self.simple_device(ui, "Microphone", mic);
                                 ui.add_space(4.0);
                                 self.simple_device(ui, "Game audio", game);
@@ -821,40 +821,116 @@ fn audio_kind_label(kind: &SourceKind) -> &'static str {
 }
 
 impl RecorderApp {
-    /// App colour swatches (same choices as Settings → General); a click
-    /// applies and saves the colour straight away.
-    fn simple_color_row(&mut self, ui: &mut egui::Ui) {
-        use super::settings::{color_swatch, COLOR_PRESETS};
-        ui.label("Colour");
-        let current = self.settings.ui_hue;
-        let mut pick: Option<Option<f32>> = None;
-        // 10 swatches of 26 px plus item spacing.
-        let row_w = 10.0 * 26.0 + 9.0 * ui.spacing().item_spacing.x;
-        centered_row(ui, row_w, |ui| {
-            if color_swatch(
-                ui,
-                theme::Palette::NIGHT.accent,
-                current.is_none(),
-                "Automatic: colours follow the background",
+    /// The screen/window capture that recordings use: the first Display or
+    /// Window capture in the program scene (else anywhere in the collection).
+    fn simple_video_source(&self) -> Option<SourceId> {
+        let is_capture = |id: &SourceId| {
+            matches!(
+                self.collection.source(*id).map(|s| &s.kind),
+                Some(SourceKind::Display { .. } | SourceKind::Window { .. })
             )
-            .clicked()
-            {
-                pick = Some(None);
+        };
+        self.collection
+            .program_scene
+            .and_then(|id| self.collection.scene(id))
+            .and_then(|s| s.items.iter().map(|i| i.source).find(|id| is_capture(id)))
+            .or_else(|| self.collection.sources.iter().map(|s| s.id).find(|id| is_capture(id)))
+    }
+
+    /// "Video" picker: which screen or window gets recorded. On Wayland the
+    /// desktop's share prompt does the choosing, so this offers to reopen it.
+    fn simple_video_picker(&mut self, ui: &mut egui::Ui) {
+        ui.label("Video");
+        let Some(id) = self.simple_video_source() else {
+            ui.label(RichText::new("No screen capture yet (View → Advanced Layout)").weak());
+            return;
+        };
+        let devices = self.devices.get();
+        let Some(src) = self.collection.source_mut(id) else {
+            return;
+        };
+        let portal_only = devices.displays.iter().all(|d| d.id == "portal");
+        let selected = match &src.kind {
+            SourceKind::Display { .. } if portal_only => {
+                "Screen or window (chosen in the share prompt)".to_owned()
             }
-            for (name, hue) in COLOR_PRESETS {
-                let selected = current.is_some_and(|h| (h - hue).abs() < 0.002);
-                let accent = theme::Palette::from_hue(hue).accent;
-                if color_swatch(ui, accent, selected, name).clicked() {
-                    pick = Some(Some(hue));
+            SourceKind::Display { monitor, .. } => match monitor.as_deref() {
+                None => "Main screen".to_owned(),
+                Some(m) => devices
+                    .displays
+                    .iter()
+                    .find(|d| d.id == m)
+                    .map(|d| format!("Screen: {}", d.name))
+                    .unwrap_or_else(|| format!("Screen: {m}")),
+            },
+            SourceKind::Window { window, .. } => match window.as_deref() {
+                None => "Window (not chosen)".to_owned(),
+                Some(w) => devices
+                    .windows
+                    .iter()
+                    .find(|d| d.id == w)
+                    .map(|d| format!("Window: {}", d.name))
+                    .unwrap_or_else(|| "Window (closed?)".to_owned()),
+            },
+            _ => return,
+        };
+        let show_cursor = match &src.kind {
+            SourceKind::Display { show_cursor, .. } | SourceKind::Window { show_cursor, .. } => *show_cursor,
+            _ => true,
+        };
+        let mut choice: Option<SourceKind> = None;
+        egui::ComboBox::from_id_salt("simple_video")
+            .selected_text(selected)
+            .width(ui.available_width().min(360.0))
+            .show_ui(ui, |ui| {
+                let is_display = matches!(src.kind, SourceKind::Display { .. });
+                let current_monitor = match &src.kind {
+                    SourceKind::Display { monitor, .. } => monitor.clone(),
+                    _ => None,
+                };
+                let current_window = match &src.kind {
+                    SourceKind::Window { window, .. } => window.clone(),
+                    _ => None,
+                };
+                if !portal_only
+                    && ui.selectable_label(is_display && current_monitor.is_none(), "Main screen").clicked()
+                {
+                    choice = Some(SourceKind::Display { monitor: None, show_cursor });
                 }
+                for d in &devices.displays {
+                    let sel = is_display && current_monitor.as_deref() == Some(d.id.as_str());
+                    let label = if d.id == "portal" {
+                        "Screen or window (choose in the share prompt)".to_owned()
+                    } else {
+                        format!("Screen: {}", d.name)
+                    };
+                    if ui.selectable_label(sel, label).clicked() {
+                        choice = Some(SourceKind::Display { monitor: Some(d.id.clone()), show_cursor });
+                    }
+                }
+                let windows: Vec<_> = devices.windows.iter().filter(|w| w.id != "portal").collect();
+                if !windows.is_empty() {
+                    ui.separator();
+                    for w in windows {
+                        let sel = current_window.as_deref() == Some(w.id.as_str());
+                        if ui.selectable_label(sel, format!("Window: {}", w.name)).clicked() {
+                            choice = Some(SourceKind::Window { window: Some(w.id.clone()), show_cursor });
+                        }
+                    }
+                }
+            });
+        if let Some(kind) = choice {
+            if kind != src.kind {
+                src.kind = kind;
             }
-        });
-        if let Some(hue) = pick {
-            if hue != current {
-                let mut s = self.settings.clone();
-                s.ui_hue = hue;
-                self.apply_settings(s);
-            }
+        }
+        if portal_only
+            && ui
+                .button("Pick screen…")
+                .on_hover_text("Opens the screen-share prompt again so you can choose another screen or window")
+                .clicked()
+        {
+            self.engine.send(Command::RecreateSource(id));
         }
     }
 }

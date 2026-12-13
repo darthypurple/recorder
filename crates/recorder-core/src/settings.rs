@@ -190,11 +190,20 @@ impl Default for StreamSettings {
 pub struct ReplayBufferSettings {
     pub enabled: bool,
     pub max_seconds: u32,
+    /// Where saved replays go; None = the recording folder.
+    pub directory: Option<PathBuf>,
+}
+
+impl ReplayBufferSettings {
+    /// The folder saved replays go to.
+    pub fn save_dir(&self, recording: &RecordingSettings) -> PathBuf {
+        self.directory.clone().unwrap_or_else(|| recording.directory.clone())
+    }
 }
 
 impl Default for ReplayBufferSettings {
     fn default() -> Self {
-        Self { enabled: false, max_seconds: 30 }
+        Self { enabled: true, max_seconds: 120, directory: None }
     }
 }
 
@@ -252,4 +261,21 @@ pub struct MusicSettings {
     pub spotify_refresh_token: String,
     /// Display name of the linked Spotify account.
     pub spotify_account: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replays_default_to_the_recording_folder() {
+        let rec = RecordingSettings { directory: PathBuf::from("/videos"), ..Default::default() };
+        let mut rb = ReplayBufferSettings::default();
+        assert_eq!(rb.save_dir(&rec), PathBuf::from("/videos"));
+        rb.directory = Some(PathBuf::from("/clips"));
+        assert_eq!(rb.save_dir(&rec), PathBuf::from("/clips"));
+        // Settings saved before this option existed still load.
+        let old: ReplayBufferSettings = serde_json::from_str(r#"{"enabled":true,"max_seconds":60}"#).unwrap();
+        assert_eq!(old.directory, None);
+    }
 }

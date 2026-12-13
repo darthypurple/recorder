@@ -213,6 +213,54 @@ pub(crate) fn layout_for(format: VideoFormat) -> Option<PixelLayout> {
 struct UserData {
     format: spa::param::video::VideoInfoRaw,
     ctx: ThreadCtx,
+    /// Set on every format change; cleared (and logged) when the first frame
+    /// in the new format arrives, so a stalled stream shows up in the log.
+    awaiting_frame: bool,
+}
+
+/// Buffer requirements sent back after each format change. Some compositors
+/// (e.g. xdg-desktop-portal-hyprland) wait for this answer after the shared
+/// window is resized and stop delivering frames without it.
+fn buffers_param() -> anyhow::Result<Vec<u8>> {
+    use pw::spa::pod::{ChoiceValue, Object, Property, PropertyFlags, Value};
+    use pw::spa::sys as spa_sys;
+    use pw::spa::utils::{Choice, ChoiceEnum, ChoiceFlags};
+    let data_types = (1i32 << spa_sys::SPA_DATA_MemPtr) | (1i32 << spa_sys::SPA_DATA_MemFd);
+    let obj = Object {
+        type_: spa_sys::SPA_TYPE_OBJECT_ParamBuffers,
+        id: spa_sys::SPA_PARAM_Buffers,
+        properties: vec![
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_buffers,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range { default: 8, min: 2, max: 16 },
+                ))),
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_blocks,
+                flags: PropertyFlags::empty(),
+                value: Value::Int(1),
+            },
+            Property {
+                key: spa_sys::SPA_PARAM_BUFFERS_dataType,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags { default: data_types, flags: vec![data_types] },
+                ))),
+            },
+        ],
+    };
+    let values = pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(Vec::new()),
+        &pw::spa::pod::Value::Object(obj),
+    )
+    .map_err(|e| anyhow::anyhow!("serializing buffers pod: {e:?}"))?
+    .0
+    .into_inner();
+    Ok(values)
 }
 
 fn format_param() -> anyhow::Result<Vec<u8>> {
@@ -309,6 +357,7 @@ fn run_pipewire(ctx: &ThreadCtx, node_id: u32, fd: OwnedFd) -> anyhow::Result<()
         .add_local_listener_with_user_data(UserData {
             format: Default::default(),
             ctx: ctx.clone(),
+            awaiting_frame: true,
         })
         .state_changed(move |_, _, old, new| {
             log::debug!("portal stream state {old:?} -> {new:?}");
@@ -321,7 +370,7 @@ fn run_pipewire(ctx: &ThreadCtx, node_id: u32, fd: OwnedFd) -> anyhow::Result<()
                 _ => {}
             }
         })
-        .param_changed(|_, ud, id, param| {
+        .param_changed(|stream, ud, id, param| {
             let Some(param) = param else { return };
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
@@ -345,6 +394,18 @@ fn run_pipewire(ctx: &ThreadCtx, node_id: u32, fd: OwnedFd) -> anyhow::Result<()
                 ud.format.size().width,
                 ud.format.size().height
             );
+            ud.awaiting_frame = true;
+            match buffers_param() {
+                Ok(bytes) => match spa::pod::Pod::from_bytes(&bytes) {
+                    Some(pod) => {
+                        if let Err(e) = stream.update_params(&mut [pod]) {
+                            log::warn!("could not answer the new stream format: {e}");
+                        }
+                    }
+                    None => log::warn!("invalid buffers pod"),
+                },
+                Err(e) => log::warn!("{e:?}"),
+            }
         })
         .process(|stream, ud| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -371,6 +432,10 @@ fn run_pipewire(ctx: &ThreadCtx, node_id: u32, fd: OwnedFd) -> anyhow::Result<()
             }
             let stride = if stride > 0 { stride as usize } else { 0 };
             if let Some(rgba) = to_rgba(&bytes[offset..end], w, h, stride, layout) {
+                if ud.awaiting_frame {
+                    ud.awaiting_frame = false;
+                    log::info!("portal stream: frames flowing at {w}x{h}");
+                }
                 ud.ctx.publish(w, h, rgba);
             }
         })
@@ -413,6 +478,12 @@ mod tests {
     #[test]
     fn format_pod_serializes() {
         assert!(!format_param().unwrap().is_empty());
+    }
+
+    #[test]
+    fn buffers_pod_serializes() {
+        let bytes = buffers_param().unwrap();
+        assert!(spa::pod::Pod::from_bytes(&bytes).is_some());
     }
 }
 

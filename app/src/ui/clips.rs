@@ -104,7 +104,7 @@ struct Worker {
 #[derive(Default)]
 pub struct ClipsLib {
     clips: Vec<Clip>,
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
     scanned: Option<Instant>,
     filter: Filter,
     textures: HashMap<PathBuf, TextureHandle>,
@@ -115,11 +115,11 @@ pub struct ClipsLib {
 }
 
 impl ClipsLib {
-    fn rescan(&mut self, dir: &Path) {
-        self.dir = dir.to_path_buf();
+    fn rescan(&mut self, dirs: &[PathBuf]) {
+        self.dirs = dirs.to_vec();
         self.scanned = Some(Instant::now());
         let mut clips = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(dir) {
+        for rd in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()) {
             for e in rd.flatten() {
                 let Ok(meta) = e.metadata() else { continue };
                 if !meta.is_file() {
@@ -294,11 +294,13 @@ fn show_in_folder(path: &Path) {
 }
 
 /// The Clips page.
-pub fn page(ui: &mut egui::Ui, lib: &mut ClipsLib, dir: &Path) -> PageAction {
+/// `dirs`: every folder clips are saved to (recordings, and replays when
+/// they go elsewhere); all are listed together, newest first.
+pub fn page(ui: &mut egui::Ui, lib: &mut ClipsLib, dirs: &[PathBuf]) -> PageAction {
     let ctx = ui.ctx().clone();
-    let stale = lib.dir != dir || lib.scanned.map(|t| t.elapsed() >= RESCAN).unwrap_or(true);
+    let stale = lib.dirs != dirs || lib.scanned.map(|t| t.elapsed() >= RESCAN).unwrap_or(true);
     if stale {
-        lib.rescan(dir);
+        lib.rescan(dirs);
     }
     lib.collect(&ctx);
     ctx.request_repaint_after(RESCAN);
@@ -321,7 +323,7 @@ pub fn page(ui: &mut egui::Ui, lib: &mut ClipsLib, dir: &Path) -> PageAction {
                     action = PageAction::OpenFolder;
                 }
                 if ui.button("Refresh").on_hover_text("Read the folder again").clicked() {
-                    lib.rescan(dir);
+                    lib.rescan(dirs);
                 }
                 ui.add_space(8.0);
                 for f in Filter::ALL.iter().rev() {
@@ -329,7 +331,8 @@ pub fn page(ui: &mut egui::Ui, lib: &mut ClipsLib, dir: &Path) -> PageAction {
                 }
             });
         });
-        ui.label(RichText::new(dir.display().to_string()).small().weak());
+        let folders: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+        ui.label(RichText::new(folders.join("  ·  ")).small().weak());
             });
         ui.add_space(12.0);
 

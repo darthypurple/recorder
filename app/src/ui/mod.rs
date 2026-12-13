@@ -86,6 +86,9 @@ pub struct RecorderApp {
     pub transform_clipboard: Option<Transform>,
     /// Items to fit to the canvas once their source size is known.
     pub pending_fit: HashSet<ItemId>,
+    /// Source and canvas size each screen/window capture was last fitted at;
+    /// a change re-fits it so recordings always show the whole capture.
+    capture_fit: HashMap<SourceId, (Size, Size)>,
     pub drag: Option<preview::DragState>,
 
     // Textures.
@@ -119,6 +122,9 @@ pub struct RecorderApp {
     /// Minimal-screen state: current page, clips library, disk space.
     simple: simple::SimpleState,
 }
+
+/// Width and height in pixels.
+type Size = (u32, u32);
 
 impl RecorderApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -169,6 +175,7 @@ impl RecorderApp {
             selected_item: None,
             transform_clipboard: None,
             pending_fit,
+            capture_fit: HashMap::new(),
             drag: None,
             program_tex: None,
             preview_tex: None,
@@ -424,6 +431,35 @@ impl RecorderApp {
             }
         }
         self.apply_pending_fits();
+        self.keep_captures_fitted();
+    }
+
+    /// Screen and window captures change size when the captured window is
+    /// resized (or a game switches between windowed and fullscreen). Re-fit
+    /// them to the canvas whenever their size or the canvas size changes, so
+    /// the recording shows the whole capture instead of a shrunken or cropped
+    /// picture.
+    fn keep_captures_fitted(&mut self) {
+        let canvas = (self.settings.video.base_width, self.settings.video.base_height);
+        let sizes = self.frames.sizes.clone();
+        for src in &self.collection.sources {
+            if !matches!(src.kind, recorder_core::SourceKind::Display { .. } | recorder_core::SourceKind::Window { .. }) {
+                continue;
+            }
+            let Some(&size) = sizes.get(&src.id) else { continue };
+            if size.0 == 0 || size.1 == 0 {
+                continue;
+            }
+            let prev = self.capture_fit.insert(src.id, (size, canvas));
+            if prev == Some((size, canvas)) {
+                continue;
+            }
+            for scene in &mut self.collection.scenes {
+                for item in scene.items.iter_mut().filter(|i| i.source == src.id) {
+                    preview::fit_to_screen(item, size, (canvas.0 as f32, canvas.1 as f32));
+                }
+            }
+        }
     }
 
     fn apply_pending_fits(&mut self) {

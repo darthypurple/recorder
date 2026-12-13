@@ -706,7 +706,7 @@ fn hotkeys_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
 }
 
 /// Named app colours for Settings → General, as hues (0..1).
-const COLOR_PRESETS: [(&str, f32); 9] = [
+pub(super) const COLOR_PRESETS: [(&str, f32); 9] = [
     ("Purple", 0.80),
     ("Pink", 0.90),
     ("Red", 0.995),
@@ -719,7 +719,7 @@ const COLOR_PRESETS: [(&str, f32); 9] = [
 ];
 
 /// A round colour swatch button; `selected` draws a white ring around it.
-fn color_swatch(ui: &mut egui::Ui, color: egui::Color32, selected: bool, tip: &str) -> egui::Response {
+pub(super) fn color_swatch(ui: &mut egui::Ui, color: egui::Color32, selected: bool, tip: &str) -> egui::Response {
     let size = egui::vec2(26.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let c = rect.center();

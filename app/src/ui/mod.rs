@@ -1,6 +1,7 @@
 //! The egui application: OBS-like layout with preview, docks, dialogs.
 
 mod backdrop;
+mod bubbles;
 mod clips;
 mod controls;
 mod devices;

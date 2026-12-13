@@ -115,6 +115,68 @@ fn poll_loop(ctx: &ThreadCtx, mut grab: impl FnMut() -> anyhow::Result<xcap::ima
     }
 }
 
+/// Streams the monitor through xcap's DXGI recorder until the source stops.
+/// Returns false if streaming could not start at all (the caller then falls
+/// back to GDI). A lost session (resolution change, secure desktop, driver
+/// reset) is restarted.
+fn stream_display(ctx: &ThreadCtx, id: Option<&str>) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut started_once = false;
+    while !ctx.stopped() {
+        let session = find_monitor(id).and_then(|m| {
+            let opts = xcap::VideoRecorderOptions::default().fps(60);
+            let (rec, rx) = m.video_recorder_with_options(opts)?;
+            rec.start()?;
+            Ok((rec, rx))
+        });
+        let (rec, rx) = match session {
+            Ok(s) => s,
+            Err(e) if !started_once => {
+                log::debug!("DXGI capture failed to start: {e}");
+                return false;
+            }
+            Err(e) => {
+                log::debug!("DXGI capture restart failed: {e}");
+                if !ctx.sleep(Duration::from_millis(500)) {
+                    break;
+                }
+                continue;
+            }
+        };
+        if !started_once {
+            log::info!("screen capture: DXGI desktop duplication");
+        }
+        started_once = true;
+        loop {
+            if ctx.stopped() {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(f) => {
+                    if !f.raw.is_empty() {
+                        ctx.publish(f.width, f.height, f.raw);
+                    } else if let Some(hdr) = f.hdr {
+                        let img = hdr.to_sdr();
+                        let (w, h) = img.dimensions();
+                        ctx.publish(w, h, img.into_raw());
+                    }
+                }
+                // Nothing changed on screen; the last frame stays published.
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    log::debug!("DXGI capture session ended; restarting");
+                    break;
+                }
+            }
+        }
+        let _ = rec.stop();
+        if !ctx.stopped() && !ctx.sleep(Duration::from_millis(200)) {
+            break;
+        }
+    }
+    true
+}
+
 pub fn create_display(
     _cfg: &SourceConfig,
     monitor: Option<&str>,
@@ -132,6 +194,14 @@ pub fn create_display(
         "display",
         true,
         move |ctx| {
+            // Stream frames with DXGI Desktop Duplication: complete frames
+            // straight from the compositor, including GPU-drawn games and
+            // video. Per-frame GDI copies (below) can catch those mid-update
+            // or black, which made the preview flicker.
+            if stream_display(&ctx, id.as_deref()) {
+                return;
+            }
+            log::warn!("DXGI screen capture unavailable; using GDI copies");
             // xcap handles are not Send; look the monitor up on the capture thread.
             let mut mon = None;
             poll_loop(&ctx, || {

@@ -84,6 +84,28 @@ pub fn list_windows() -> Vec<DeviceInfo> {
     screen::list_windows()
 }
 
+/// What screen or window is being shared for capture `id`, as chosen in the
+/// Wayland share prompt (e.g. "Screen: DP-1 (2560×1440)"). None elsewhere or
+/// before the prompt was answered.
+pub fn screen_choice(id: recorder_core::SourceId) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    return linux::portal::current_selection(id);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// Make the next start of screen/window capture `id` ask again which screen
+/// or window to share (Wayland share prompt). No-op where no prompt is used.
+pub fn forget_screen_choice(id: recorder_core::SourceId) {
+    #[cfg(target_os = "linux")]
+    linux::portal::forget_selection(id);
+    #[cfg(not(target_os = "linux"))]
+    let _ = id;
+}
+
 /// Camera devices (V4L2 nodes on Linux, DirectShow devices on Windows).
 pub fn list_webcams() -> Vec<DeviceInfo> {
     ffmpeg::list_webcams()

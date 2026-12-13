@@ -621,6 +621,9 @@ fn video_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
         .num_columns(2)
         .spacing([12.0, 8.0])
         .show(ui, |ui| {
+            ui.label("Video quality");
+            quality_picker(ui, v);
+            ui.end_row();
             ui.label("Base (canvas) resolution");
             res_editor(ui, "base_res", &mut v.base_width, &mut v.base_height);
             ui.end_row();
@@ -643,6 +646,45 @@ fn video_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
             });
             ui.end_row();
         });
+}
+
+/// Quick picks for the recorded video size, by height.
+const QUALITIES: &[(u32, &str)] = &[
+    (480, "480p"),
+    (720, "720p"),
+    (1080, "1080p"),
+    (1440, "1440p"),
+    (2160, "4K"),
+];
+
+/// Output width for a quality `height`, keeping the canvas shape and rounded
+/// to an even number (video encoders need even sizes).
+fn quality_width(base_w: u32, base_h: u32, height: u32) -> u32 {
+    let w = (base_w.max(1) as f64 * height as f64 / base_h.max(1) as f64).round() as u32;
+    (w + 1) & !1
+}
+
+/// One-click output resolution: 480p, 720p, 1080p, 1440p or 4K. Sizes above
+/// the canvas are greyed out, since upscaling adds no detail.
+fn quality_picker(ui: &mut egui::Ui, v: &mut recorder_core::VideoSettings) {
+    ui.horizontal(|ui| {
+        for &(h, name) in QUALITIES {
+            let w = quality_width(v.base_width, v.base_height, h);
+            let on = v.output_width == w && v.output_height == h;
+            let fits = h <= v.base_height;
+            let r = ui
+                .add_enabled(fits, egui::Button::selectable(on, name))
+                .on_hover_text(format!("Record at {w}×{h}"))
+                .on_disabled_hover_text(format!(
+                    "Higher than your {}p canvas: raise the base resolution first",
+                    v.base_height
+                ));
+            if r.clicked() {
+                v.output_width = w;
+                v.output_height = h;
+            }
+        }
+    });
 }
 
 fn res_editor(ui: &mut egui::Ui, id: &str, w: &mut u32, h: &mut u32) {
@@ -731,4 +773,18 @@ fn color_swatch(ui: &mut egui::Ui, color: egui::Color32, selected: bool, tip: &s
     }
     painter.circle_filled(c, 9.5, color);
     resp.on_hover_text(tip)
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::quality_width;
+
+    #[test]
+    fn quality_keeps_the_canvas_shape_with_even_widths() {
+        assert_eq!(quality_width(1920, 1080, 720), 1280);
+        assert_eq!(quality_width(1920, 1080, 480), 854);
+        assert_eq!(quality_width(1920, 1080, 2160), 3840);
+        assert_eq!(quality_width(2560, 1080, 720), 1708);
+        assert_eq!(quality_width(1080, 1920, 720), 406);
+    }
 }

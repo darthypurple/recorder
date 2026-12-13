@@ -152,11 +152,22 @@ pub struct MixerChannel {
     pub monitor: bool,
     /// Stereo balance -1.0 (left) ..= 1.0 (right).
     pub balance: f32,
+    /// RNNoise noise suppression. None = automatic: on for microphones
+    /// (`AudioInput`), off for everything else.
+    #[serde(default)]
+    pub noise_suppression: Option<bool>,
 }
 
 impl MixerChannel {
     pub fn new(source: SourceId) -> Self {
-        Self { source, volume_db: 0.0, muted: false, monitor: false, balance: 0.0 }
+        Self { source, volume_db: 0.0, muted: false, monitor: false, balance: 0.0, noise_suppression: None }
+    }
+
+    /// Whether noise suppression applies to a source of this kind, resolving
+    /// the automatic default.
+    pub fn noise_suppression_for(&self, kind: &crate::SourceKind) -> bool {
+        self.noise_suppression
+            .unwrap_or(matches!(kind, crate::SourceKind::AudioInput { .. }))
     }
 }
 

@@ -8,6 +8,7 @@ use recorder_core::{AudioBuffer, AudioFormat, AudioLevels, AudioSource, MixerCha
 use ringbuf::traits::Observer;
 
 use crate::cpal_io::{self, StreamGuard};
+use crate::denoise::Denoiser;
 use crate::dsp::{db_to_linear, pan_gains, soft_clip, Meter, Resampler};
 use crate::ring::{push_frames, SampleProd};
 
@@ -29,6 +30,11 @@ struct Channel {
     block: Vec<f32>,
     meter: Meter,
     settings: MixerChannel,
+    /// Present while noise suppression is on (and the format supports it).
+    denoiser: Option<Denoiser>,
+    denoised: Vec<f32>,
+    /// Already warned that noise suppression can't run at this sample rate.
+    denoise_warned: bool,
 }
 
 enum MonitorSink {
@@ -179,6 +185,9 @@ impl Mixer {
             block: Vec::new(),
             meter: Meter::default(),
             settings,
+            denoiser: None,
+            denoised: Vec::new(),
+            denoise_warned: false,
         });
     }
 
@@ -263,13 +272,32 @@ impl Mixer {
         for c in &mut self.channels {
             c.drained.clear();
             c.src.drain(&mut c.drained);
-            match &mut c.conv {
+            let engine_fmt: &[f32] = match &mut c.conv {
                 Some(conv) => {
                     c.converted.clear();
                     conv.process(&c.drained, &mut c.converted);
-                    c.fifo.extend(c.converted.iter().copied());
+                    &c.converted
                 }
-                None => c.fifo.extend(c.drained.iter().copied()),
+                None => &c.drained,
+            };
+            if c.settings.noise_suppression == Some(true) {
+                if c.denoiser.is_none() && !c.denoise_warned {
+                    c.denoiser = Denoiser::new(rate, self.fmt.channels);
+                    if c.denoiser.is_none() {
+                        log::warn!("noise suppression needs 48 kHz audio; engine runs at {rate} Hz");
+                        c.denoise_warned = true;
+                    }
+                }
+            } else {
+                c.denoiser = None;
+            }
+            match &mut c.denoiser {
+                Some(d) => {
+                    c.denoised.clear();
+                    d.process(engine_fmt, &mut c.denoised);
+                    c.fifo.extend(c.denoised.iter().copied());
+                }
+                None => c.fifo.extend(engine_fmt.iter().copied()),
             }
             // Bound latency: drop stale audio (oldest first), frame aligned.
             if c.fifo.len() > max_fifo {

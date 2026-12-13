@@ -292,6 +292,10 @@ fn create_worker(shared: &Arc<Shared>, cfg: SourceConfig, generation: u64, fmt: 
 /// audio / mic) are always live.
 pub fn effective_channel(collection: &SceneCollection, ch: &MixerChannel) -> MixerChannel {
     let mut ch = ch.clone();
+    // The mixer only sees a concrete on/off, so resolve the automatic default here.
+    if let Some(src) = collection.source(ch.source) {
+        ch.noise_suppression = Some(ch.noise_suppression_for(&src.kind));
+    }
     let in_any_scene = collection
         .scenes
         .iter()

@@ -147,6 +147,13 @@ impl RecorderApp {
                                 None => {}
                             }
                         }
+                        if chan.noise_suppression_for(&src.kind) {
+                            track_label(
+                                ui,
+                                "Noise suppression",
+                                "Background noise is removed (RNNoise). Toggle in Options.",
+                            );
+                        }
                         if let super::sources::SourceHealth::Error(e) = health {
                             ui.label(RichText::new("⛔").color(theme::DANGER))
                                 .on_hover_text(e);
@@ -165,6 +172,17 @@ impl RecorderApp {
                                     }
                                 });
                                 ui.checkbox(&mut chan.monitor, "Monitor (hear locally)");
+                                let mut denoise = chan.noise_suppression_for(&src.kind);
+                                if ui
+                                    .checkbox(&mut denoise, "Noise suppression")
+                                    .on_hover_text(
+                                        "RNNoise: removes background noise such as fans, \
+                                         keyboard and room noise. On by default for microphones.",
+                                    )
+                                    .changed()
+                                {
+                                    chan.noise_suppression = Some(denoise);
+                                }
                                 ui.separator();
                                 if ui.button("Properties…").clicked() {
                                     props = Some(src.id);

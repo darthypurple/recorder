@@ -21,6 +21,9 @@ an egui interface, and encodes with `ffmpeg`.
 - **Audio mixer:** per-source meters with green/yellow/red zones and peak hold,
   volume from −60 to +26 dB, mute, monitoring (hear it locally on a chosen device),
   and stereo balance. A master meter shows the mixed output.
+- **Noise suppression:** RNNoise (via the pure-Rust `nnnoiseless`) removes fan,
+  room and keyboard noise. On by default for microphones; toggle per source in
+  the mixer's **Options** menu. Adds 10 ms of latency to that source.
 - **Studio mode:** edit the preview, then send it to program with a transition.
   The transitions are cut, fade, slide left/right, swipe and fade-to-black, and
   you can set the duration.

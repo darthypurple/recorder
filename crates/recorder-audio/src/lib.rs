@@ -14,6 +14,7 @@
 //! lock-free ring that `AudioSource::drain` empties without blocking.
 
 mod cpal_io;
+mod denoise;
 mod dsp;
 #[cfg(target_os = "linux")]
 mod linux;

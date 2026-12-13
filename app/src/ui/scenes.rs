@@ -12,11 +12,40 @@ impl RecorderApp {
         let studio = self.settings.studio_mode;
         let mut switch_to: Option<SceneId> = None;
         let mut action: Option<(SceneAction, SceneId)> = None;
-
-        let list_h = (ui.available_height() - 30.0).max(40.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add").on_hover_text("Add scene").clicked() {
+                self.rename = Some(RenameDialog {
+                    target: RenameTarget::NewScene,
+                    text: self.unique_scene_name("Scene"),
+                    focus: true,
+                });
+            }
+            let enabled = current.is_some();
+            if let Some(id) = current {
+                if ui
+                    .add_enabled(
+                        enabled && self.collection.scenes.len() > 1,
+                        egui::Button::new("Remove"),
+                    )
+                    .on_hover_text("Remove scene")
+                    .clicked()
+                {
+                    action = Some((SceneAction::Remove, id));
+                }
+                if ui.button("Up").on_hover_text("Move up").clicked() {
+                    action = Some((SceneAction::Up, id));
+                }
+                if ui.button("Down").on_hover_text("Move down").clicked() {
+                    action = Some((SceneAction::Down, id));
+                }
+                if ui.button("Duplicate").on_hover_text("Duplicate scene").clicked() {
+                    action = Some((SceneAction::Duplicate, id));
+                }
+            }
+        });
+        ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("scenes_scroll")
-            .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
@@ -50,39 +79,6 @@ impl RecorderApp {
                     }
                 });
             });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("➕").on_hover_text("Add scene").clicked() {
-                self.rename = Some(RenameDialog {
-                    target: RenameTarget::NewScene,
-                    text: self.unique_scene_name("Scene"),
-                    focus: true,
-                });
-            }
-            let enabled = current.is_some();
-            if let Some(id) = current {
-                if ui
-                    .add_enabled(
-                        enabled && self.collection.scenes.len() > 1,
-                        egui::Button::new("➖"),
-                    )
-                    .on_hover_text("Remove scene")
-                    .clicked()
-                {
-                    action = Some((SceneAction::Remove, id));
-                }
-                if ui.button("⏶").on_hover_text("Move up").clicked() {
-                    action = Some((SceneAction::Up, id));
-                }
-                if ui.button("⏷").on_hover_text("Move down").clicked() {
-                    action = Some((SceneAction::Down, id));
-                }
-                if ui.button("📋").on_hover_text("Duplicate").clicked() {
-                    action = Some((SceneAction::Duplicate, id));
-                }
-            }
-        });
 
         if let Some(id) = switch_to {
             if Some(id) != current {

@@ -139,6 +139,9 @@ impl RecorderApp {
                     .exact_size(160.0)
                     .show(ui, |ui| {
                         for t in SettingsTab::ALL {
+                            if t == SettingsTab::Stream && !super::STREAMING_ENABLED {
+                                continue;
+                            }
                             if ui
                                 .add_sized(
                                     [150.0, 26.0],
@@ -620,7 +623,7 @@ fn hotkeys_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
         .spacing([12.0, 6.0])
         .striped(true)
         .show(ui, |ui| {
-            for a in HotkeyAction::ALL {
+            for a in HotkeyAction::ALL.into_iter().filter(HotkeyAction::enabled) {
                 ui.label(a.label());
                 let capturing = dlg.capture == Some(a);
                 let current = a.binding(&mut dlg.draft.hotkeys).clone();

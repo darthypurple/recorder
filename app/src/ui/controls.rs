@@ -73,7 +73,8 @@ impl RecorderApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let streaming = self.status.streaming.is_some();
-                if ui
+                if super::STREAMING_ENABLED
+                    && ui
                     .add(big(
                         if streaming {
                             "Stop Streaming"

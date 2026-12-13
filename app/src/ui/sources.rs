@@ -213,16 +213,38 @@ impl RecorderApp {
         let mut props: Option<SourceId> = None;
         let mut rename: Option<SourceId> = None;
         let mut retry: Option<SourceId> = None;
-
-        let list_h = (ui.available_height() - 30.0).max(40.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button("Add", |ui| self.add_source_menu(ui))
+                .response
+                .on_hover_text("Add source");
+            let sel = self
+                .selected_item
+                .filter(|id| scene.items.iter().any(|i| i.id == *id));
+            ui.add_enabled_ui(sel.is_some(), |ui| {
+                if ui.button("Remove").on_hover_text("Remove source").clicked() {
+                    remove = sel;
+                }
+                if ui.button("Properties").on_hover_text("Properties").clicked() {
+                    props = sel
+                        .and_then(|id| scene.items.iter().find(|i| i.id == id))
+                        .map(|i| i.source);
+                }
+                if ui.button("Up").on_hover_text("Move up").clicked() {
+                    op = sel.map(|id| (id, ItemOp::Up));
+                }
+                if ui.button("Down").on_hover_text("Move down").clicked() {
+                    op = sel.map(|id| (id, ItemOp::Down));
+                }
+            });
+        });
+        ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("sources_scroll")
-            .max_height(list_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if scene.items.is_empty() {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("No sources. Click ➕ to add one.").weak());
+                    ui.label(RichText::new("No sources yet. Click Add to add one.").weak());
                 }
                 // Top-most item first, like OBS.
                 for item in scene.items.iter().rev() {
@@ -303,32 +325,6 @@ impl RecorderApp {
                     });
                 }
             });
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.menu_button("➕", |ui| self.add_source_menu(ui))
-                .response
-                .on_hover_text("Add source");
-            let sel = self
-                .selected_item
-                .filter(|id| scene.items.iter().any(|i| i.id == *id));
-            ui.add_enabled_ui(sel.is_some(), |ui| {
-                if ui.button("➖").on_hover_text("Remove source").clicked() {
-                    remove = sel;
-                }
-                if ui.button("⚙").on_hover_text("Properties").clicked() {
-                    props = sel
-                        .and_then(|id| scene.items.iter().find(|i| i.id == id))
-                        .map(|i| i.source);
-                }
-                if ui.button("⏶").on_hover_text("Move up").clicked() {
-                    op = sel.map(|id| (id, ItemOp::Up));
-                }
-                if ui.button("⏷").on_hover_text("Move down").clicked() {
-                    op = sel.map(|id| (id, ItemOp::Down));
-                }
-            });
-        });
 
         if let Some((id, o)) = op {
             self.item_op(id, o);

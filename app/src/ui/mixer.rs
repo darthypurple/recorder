@@ -107,7 +107,7 @@ impl RecorderApp {
                                 .on_hover_text(e);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.menu_button("⚙", |ui| {
+                            ui.menu_button("Options", |ui| {
                                 ui.label(RichText::new("Advanced audio").strong());
                                 ui.horizontal(|ui| {
                                     ui.label("Balance");
@@ -130,13 +130,13 @@ impl RecorderApp {
                                     ui.close();
                                 }
                             });
-                            let mon = ui.selectable_label(chan.monitor, "🎧").on_hover_text(
+                            let mon = ui.selectable_label(chan.monitor, "Monitor").on_hover_text(
                                 "Monitor: play this source on the monitoring device",
                             );
                             if mon.clicked() {
                                 chan.monitor = !chan.monitor;
                             }
-                            let mute_icon = if chan.muted { "🔇" } else { "🔊" };
+                            let mute_icon = if chan.muted { "Muted" } else { "Mute" };
                             let mute = ui.add(
                                 egui::Button::new(RichText::new(mute_icon).color(if chan.muted {
                                     theme::DANGER

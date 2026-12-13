@@ -19,6 +19,11 @@ pub enum HotkeyAction {
 }
 
 impl HotkeyAction {
+    /// Whether this action is offered (streaming is hidden while recording-only).
+    pub fn enabled(&self) -> bool {
+        super::STREAMING_ENABLED || *self != HotkeyAction::ToggleStreaming
+    }
+
     pub const ALL: [HotkeyAction; 7] = [
         HotkeyAction::ToggleRecording,
         HotkeyAction::ToggleStreaming,
@@ -129,7 +134,7 @@ impl RecorderApp {
             if typing && !has_modifier {
                 continue;
             }
-            for action in HotkeyAction::ALL {
+            for action in HotkeyAction::ALL.into_iter().filter(HotkeyAction::enabled) {
                 let b = action.binding(&mut hk);
                 if !b.is_empty() && b.eq_ignore_ascii_case(&combo) {
                     self.run_hotkey(action);

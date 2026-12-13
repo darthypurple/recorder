@@ -41,7 +41,7 @@ impl RecorderApp {
                 ui.label(RichText::new(format!("Dropped {dropped} · Lagged {lagged}")).monospace())
                     .on_hover_text("Dropped: frames the encoder could not keep up with.\nLagged: frames duplicated because rendering fell behind.");
                 ui.separator();
-                match &st.streaming {
+                match st.streaming.as_ref().filter(|_| super::STREAMING_ENABLED) {
                     Some(o) => {
                         let dot = if blink { "●" } else { "○" };
                         ui.label(RichText::new(format!("{:.0} kb/s", o.bitrate_kbps)).monospace());
@@ -52,9 +52,10 @@ impl RecorderApp {
                                 .color(theme::LIVE),
                         );
                     }
-                    None => {
+                    None if super::STREAMING_ENABLED => {
                         ui.label(RichText::new("LIVE 00:00:00").monospace().weak());
                     }
+                    None => {}
                 }
                 match &st.recording {
                     Some(o) => {

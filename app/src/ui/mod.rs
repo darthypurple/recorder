@@ -30,6 +30,9 @@ use crate::persistence;
 
 pub use devices::DeviceCache;
 
+/// Streaming is hidden for now: Recorder is recording-only. Flip to re-enable the
+/// streaming controls, settings tab, hotkey and status readout.
+pub const STREAMING_ENABLED: bool = false;
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(1500);
 const UNDO_LIMIT: usize = 100;
 
@@ -526,7 +529,7 @@ impl RecorderApp {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.heading(format!("Recorder {}", env!("CARGO_PKG_VERSION")));
-                ui.label("An OBS-style recording and streaming studio written in Rust.");
+                ui.label("An OBS-style recording studio written in Rust.");
                 ui.add_space(4.0);
                 ui.label("Linux (Wayland/X11) and Windows. Encoding via ffmpeg.");
                 ui.hyperlink_to("Source code", env!("CARGO_PKG_REPOSITORY"));
@@ -567,6 +570,8 @@ impl RecorderApp {
                         ui.end_row();
                         for (label, o) in
                             [("Recording", &st.recording), ("Streaming", &st.streaming)]
+                                .into_iter()
+                                .filter(|(l, _)| STREAMING_ENABLED || *l != "Streaming")
                         {
                             ui.label(RichText::new(label).strong());
                             ui.label(if o.is_some() { "active" } else { "inactive" });
@@ -986,10 +991,11 @@ impl eframe::App for RecorderApp {
 impl RecorderApp {
     fn docks(&mut self, ui: &mut egui::Ui) {
         // Take exactly the panel's space so the resizable panel never grows by itself.
-        let area = ui
-            .available_rect_before_wrap()
-            .shrink2(egui::vec2(0.0, 2.0));
-        ui.allocate_rect(area, egui::Sense::hover());
+        // Allocating anything smaller than the full rect makes the panel record a
+        // smaller size each frame, so it creeps back down after being dragged up.
+        let full = ui.available_rect_before_wrap();
+        ui.allocate_rect(full, egui::Sense::hover());
+        let area = full.shrink2(egui::vec2(0.0, 2.0));
         let spacing = 6.0;
         let widths = [0.15, 0.19, 0.36, 0.12, 0.18];
         let usable = area.width() - spacing * (widths.len() as f32 - 1.0);

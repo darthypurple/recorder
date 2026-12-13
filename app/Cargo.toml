@@ -23,7 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
-eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links", "persistence"] }
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 rfd = "0.18"
 directories = "6"

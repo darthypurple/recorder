@@ -1,1 +1,36 @@
-fn main() {}
+//! Recorder: an OBS-style recording and streaming studio.
+
+// Hide the console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod engine;
+mod persistence;
+mod ui;
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
+        "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,zbus=warn,tracing=warn,egui_glow=warn",
+    ))
+    .format_timestamp_millis()
+    .init();
+    log::info!(
+        "Recorder {} starting; config in {}",
+        env!("CARGO_PKG_VERSION"),
+        persistence::config_dir().display()
+    );
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Recorder")
+            .with_app_id("recorder")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1024.0, 640.0]),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Recorder",
+        options,
+        Box::new(|cc| Ok(Box::new(ui::RecorderApp::new(cc)))),
+    )
+}

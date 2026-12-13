@@ -1,0 +1,646 @@
+//! Settings window with tabs; edits a draft that is applied on Apply/OK.
+
+use egui::RichText;
+use recorder_core::{Container, EncoderSettings, RateControl, Settings, Theme, VideoEncoder};
+
+use super::hotkeys::{pressed_combos, HotkeyAction};
+use super::widgets::device_combo;
+use super::{theme, RecorderApp};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Stream,
+    Output,
+    ReplayBuffer,
+    Audio,
+    Video,
+    Hotkeys,
+    Music,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 8] = [
+        SettingsTab::General,
+        SettingsTab::Stream,
+        SettingsTab::Output,
+        SettingsTab::ReplayBuffer,
+        SettingsTab::Audio,
+        SettingsTab::Video,
+        SettingsTab::Hotkeys,
+        SettingsTab::Music,
+    ];
+
+    fn label(&self) -> &'static str {
+        match self {
+            SettingsTab::General => "General",
+            SettingsTab::Stream => "Stream",
+            SettingsTab::Output => "Output / Recording",
+            SettingsTab::ReplayBuffer => "Replay Buffer",
+            SettingsTab::Audio => "Audio",
+            SettingsTab::Video => "Video",
+            SettingsTab::Hotkeys => "Hotkeys",
+            SettingsTab::Music => "Music",
+        }
+    }
+}
+
+pub struct SettingsDialog {
+    pub draft: Settings,
+    pub tab: SettingsTab,
+    pub show_key: bool,
+    /// Hotkey currently being captured.
+    pub capture: Option<HotkeyAction>,
+    pub message: Option<String>,
+}
+
+impl SettingsDialog {
+    pub fn new(s: &Settings) -> Self {
+        Self {
+            draft: s.clone(),
+            tab: SettingsTab::General,
+            show_key: false,
+            capture: None,
+            message: None,
+        }
+    }
+}
+
+const RESOLUTIONS: &[(u32, u32)] = &[
+    (1280, 720),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+    (1080, 1920),
+];
+
+const X264_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+];
+const NVENC_PRESETS: &[&str] = &["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+const SVT_PRESETS: &[&str] = &["4", "6", "8", "10", "12"];
+
+impl RecorderApp {
+    pub fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.settings_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut action: Option<&str> = None;
+
+        // Hotkey capture consumes the next key press.
+        if let Some(a) = dlg.capture {
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                dlg.capture = None;
+            } else if let Some(combo) = pressed_combos(ctx).into_iter().next() {
+                *a.binding(&mut dlg.draft.hotkeys) = combo;
+                dlg.capture = None;
+            }
+        }
+
+        egui::Window::new("Settings")
+            .id(egui::Id::unique("settings_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([760.0, 520.0])
+            .min_width(620.0)
+            .show(ctx, |ui| {
+                egui::Panel::bottom("settings_buttons").show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if let Some(m) = &dlg.message {
+                            ui.label(RichText::new(m).color(theme::WARN));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Apply").clicked() {
+                                action = Some("apply");
+                            }
+                            if ui.button("Cancel").clicked() {
+                                action = Some("cancel");
+                            }
+                            if ui.button("OK").clicked() {
+                                action = Some("ok");
+                            }
+                        });
+                    });
+                });
+                egui::Panel::left("settings_tabs")
+                    .resizable(false)
+                    .exact_size(160.0)
+                    .show(ui, |ui| {
+                        for t in SettingsTab::ALL {
+                            if ui
+                                .add_sized(
+                                    [150.0, 26.0],
+                                    egui::Button::selectable(dlg.tab == t, t.label()),
+                                )
+                                .clicked()
+                            {
+                                dlg.tab = t;
+                            }
+                        }
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match dlg.tab {
+                            SettingsTab::General => general_tab(ui, &mut dlg),
+                            SettingsTab::Stream => self.stream_tab(ui, &mut dlg),
+                            SettingsTab::Output => self.output_tab(ui, &mut dlg),
+                            SettingsTab::ReplayBuffer => replay_tab(ui, &mut dlg),
+                            SettingsTab::Audio => self.audio_tab(ui, &mut dlg),
+                            SettingsTab::Video => video_tab(ui, &mut dlg),
+                            SettingsTab::Hotkeys => hotkeys_tab(ui, &mut dlg),
+                            SettingsTab::Music => self.music_link_ui(ui),
+                        });
+                });
+            });
+
+        if !open {
+            action = Some("cancel");
+        }
+        match action {
+            Some("cancel") => {}
+            Some(a) => {
+                let ok = self.try_apply_settings(&mut dlg);
+                if a == "apply" || !ok {
+                    self.settings_dialog = Some(dlg);
+                }
+            }
+            None => self.settings_dialog = Some(dlg),
+        }
+    }
+
+    /// Apply the draft; refuses format changes while outputs run.
+    fn try_apply_settings(&mut self, dlg: &mut SettingsDialog) -> bool {
+        let mut draft = dlg.draft.clone();
+        // Music settings are owned by the MusicService.
+        draft.music = self.music.settings();
+        draft.last_collection = self.settings.last_collection.clone();
+        let active = self.status.any_output_active();
+        let mut ok = true;
+        if active && (draft.video != self.settings.video || draft.audio != self.settings.audio) {
+            draft.video = self.settings.video.clone();
+            draft.audio = self.settings.audio;
+            dlg.draft.video = draft.video.clone();
+            dlg.draft.audio = draft.audio;
+            dlg.message = Some(
+                "Video/audio format can't change while recording, streaming or the replay buffer is active."
+                    .into(),
+            );
+            ok = false;
+        } else {
+            dlg.message = None;
+        }
+        if draft.video.output_width % 2 == 1 {
+            draft.video.output_width += 1;
+        }
+        if draft.video.output_height % 2 == 1 {
+            draft.video.output_height += 1;
+        }
+        self.apply_settings(draft);
+        ok
+    }
+
+    fn stream_tab(&mut self, ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+        let s = &mut dlg.draft.streaming;
+        ui.heading("Stream");
+        egui::Grid::new("stream_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Service");
+                let services = recorder_output::stream_services();
+                egui::ComboBox::from_id_salt("stream_service")
+                    .selected_text(&s.service)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for (name, server) in &services {
+                            if ui.selectable_label(s.service == *name, *name).clicked() {
+                                s.service = name.to_string();
+                                if !server.is_empty() {
+                                    s.server = server.to_string();
+                                }
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("Server");
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.server)
+                        .desired_width(380.0)
+                        .hint_text("rtmp://… or srt://…"),
+                );
+                ui.end_row();
+                ui.label("Stream key");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut s.stream_key)
+                            .password(!dlg.show_key)
+                            .desired_width(300.0),
+                    );
+                    if ui
+                        .button(if dlg.show_key { "Hide" } else { "Show" })
+                        .clicked()
+                    {
+                        dlg.show_key = !dlg.show_key;
+                    }
+                });
+                ui.end_row();
+            });
+        ui.add_space(10.0);
+        ui.heading("Streaming encoder");
+        self.encoder_editor(ui, "stream_enc", &mut dlg.draft.streaming.encoder, true);
+    }
+
+    fn output_tab(&mut self, ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+        let r = &mut dlg.draft.recording;
+        ui.heading("Recording");
+        egui::Grid::new("rec_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Recording path");
+                ui.horizontal(|ui| {
+                    let mut s = r.directory.to_string_lossy().into_owned();
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut s).desired_width(320.0))
+                        .changed()
+                    {
+                        r.directory = s.into();
+                    }
+                    if ui.button("Browse…").clicked() {
+                        let mut d = rfd::FileDialog::new();
+                        if r.directory.is_dir() {
+                            d = d.set_directory(&r.directory);
+                        }
+                        if let Some(p) = d.pick_folder() {
+                            r.directory = p;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Container");
+                egui::ComboBox::from_id_salt("rec_container")
+                    .selected_text(container_label(r.container))
+                    .show_ui(ui, |ui| {
+                        for c in Container::ALL {
+                            ui.selectable_value(&mut r.container, c, container_label(c));
+                        }
+                    });
+                ui.end_row();
+                ui.label("Filename format");
+                ui.vertical(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut r.filename_format).desired_width(320.0));
+                    let example = recorder_output::recording_path(r);
+                    ui.label(
+                        RichText::new(format!("e.g. {}", example.display()))
+                            .weak()
+                            .small(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "strftime: %Y year, %m month, %d day, %H hour, %M minute, %S second",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
+                ui.end_row();
+            });
+        if r.container == Container::Mp4 || r.container == Container::Mov {
+            ui.label(
+                RichText::new("Tip: MKV survives crashes; MP4/MOV files are unreadable if recording is interrupted.")
+                    .color(theme::WARN)
+                    .small(),
+            );
+        }
+        ui.add_space(10.0);
+        ui.heading("Recording encoder");
+        self.encoder_editor(ui, "rec_enc", &mut dlg.draft.recording.encoder, false);
+    }
+
+    fn encoder_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        e: &mut EncoderSettings,
+        streaming: bool,
+    ) {
+        let devices = self.devices.get();
+        egui::Grid::new(id)
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Encoder");
+                let label = |enc: VideoEncoder| -> String {
+                    match devices
+                        .encoders
+                        .as_ref()
+                        .and_then(|v| v.iter().find(|(x, _)| *x == enc))
+                    {
+                        Some((_, true)) => enc.label().to_string(),
+                        Some((_, false)) => format!("{} (unavailable)", enc.label()),
+                        None => format!("{} (probing…)", enc.label()),
+                    }
+                };
+                egui::ComboBox::from_id_salt(format!("{id}_encoder"))
+                    .selected_text(label(e.encoder))
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for enc in VideoEncoder::ALL {
+                            let avail = self.devices.encoder_available(enc) != Some(false);
+                            let resp = ui.add_enabled(
+                                avail,
+                                egui::Button::selectable(e.encoder == enc, label(enc)),
+                            );
+                            if resp.clicked() {
+                                e.encoder = enc;
+                                e.preset = default_preset(enc).to_string();
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("Rate control");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut e.rate_control, RateControl::Cbr, "CBR");
+                    ui.selectable_value(&mut e.rate_control, RateControl::Vbr, "VBR");
+                    ui.selectable_value(
+                        &mut e.rate_control,
+                        RateControl::Quality,
+                        "Quality (CRF/CQP)",
+                    );
+                });
+                ui.end_row();
+                if e.rate_control == RateControl::Quality {
+                    ui.label("Quality");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Slider::new(&mut e.quality, 0..=51));
+                        ui.label(
+                            RichText::new("lower = better, 18–23 typical")
+                                .weak()
+                                .small(),
+                        );
+                    });
+                } else {
+                    ui.label("Bitrate");
+                    ui.add(
+                        egui::DragValue::new(&mut e.bitrate_kbps)
+                            .range(200..=100_000)
+                            .speed(50)
+                            .suffix(" kb/s"),
+                    );
+                }
+                ui.end_row();
+                ui.label("Preset");
+                let presets = presets_for(e.encoder);
+                egui::ComboBox::from_id_salt(format!("{id}_preset"))
+                    .selected_text(&e.preset)
+                    .show_ui(ui, |ui| {
+                        for p in presets {
+                            ui.selectable_value(&mut e.preset, p.to_string(), *p);
+                        }
+                    });
+                ui.end_row();
+                ui.label("Keyframe interval");
+                ui.add(
+                    egui::DragValue::new(&mut e.keyframe_sec)
+                        .range(1..=20)
+                        .suffix(" s"),
+                );
+                ui.end_row();
+                ui.label("Audio bitrate");
+                egui::ComboBox::from_id_salt(format!("{id}_abr"))
+                    .selected_text(format!("{} kb/s", e.audio_bitrate_kbps))
+                    .show_ui(ui, |ui| {
+                        for b in [64, 96, 128, 160, 192, 256, 320] {
+                            ui.selectable_value(&mut e.audio_bitrate_kbps, b, format!("{b} kb/s"));
+                        }
+                    });
+                ui.end_row();
+            });
+        if streaming && e.rate_control == RateControl::Quality {
+            ui.label(
+                RichText::new("Most streaming services require CBR.")
+                    .color(theme::WARN)
+                    .small(),
+            );
+        }
+    }
+
+    fn audio_tab(&mut self, ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+        let devices = self.devices.get();
+        ui.heading("Audio");
+        egui::Grid::new("audio_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Sample rate");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut dlg.draft.audio.sample_rate, 44_100, "44.1 kHz");
+                    ui.selectable_value(&mut dlg.draft.audio.sample_rate, 48_000, "48 kHz");
+                });
+                ui.end_row();
+                ui.label("Channels");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut dlg.draft.audio.channels, 1, "Mono");
+                    ui.selectable_value(&mut dlg.draft.audio.channels, 2, "Stereo");
+                });
+                ui.end_row();
+                ui.label("Monitoring device");
+                ui.horizontal(|ui| {
+                    device_combo(
+                        ui,
+                        "monitor_dev",
+                        &mut dlg.draft.monitor_device,
+                        &devices.outputs,
+                        "Default output",
+                    );
+                    if ui.button("⟳").on_hover_text("Refresh devices").clicked() {
+                        self.devices.refresh(self.music.clone(), false);
+                    }
+                });
+                ui.end_row();
+            });
+        if self.status.any_output_active() {
+            ui.label(
+                RichText::new("Sample rate and channels are locked while outputs are active.")
+                    .color(theme::WARN),
+            );
+        }
+    }
+}
+
+fn container_label(c: Container) -> String {
+    format!("{} (.{})", format!("{c:?}").to_uppercase(), c.extension())
+}
+
+fn presets_for(enc: VideoEncoder) -> &'static [&'static str] {
+    match enc {
+        VideoEncoder::X264 | VideoEncoder::X265 => X264_PRESETS,
+        VideoEncoder::NvencH264 | VideoEncoder::NvencHevc => NVENC_PRESETS,
+        VideoEncoder::SvtAv1 => SVT_PRESETS,
+        VideoEncoder::VaapiH264 | VideoEncoder::VaapiHevc => &["default"],
+    }
+}
+
+fn default_preset(enc: VideoEncoder) -> &'static str {
+    match enc {
+        VideoEncoder::X264 | VideoEncoder::X265 => "veryfast",
+        VideoEncoder::NvencH264 | VideoEncoder::NvencHevc => "p4",
+        VideoEncoder::SvtAv1 => "8",
+        VideoEncoder::VaapiH264 | VideoEncoder::VaapiHevc => "default",
+    }
+}
+
+fn general_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+    ui.heading("General");
+    egui::Grid::new("general_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Theme");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut dlg.draft.theme, Theme::Dark, "Dark");
+                ui.selectable_value(&mut dlg.draft.theme, Theme::Light, "Light");
+                ui.selectable_value(&mut dlg.draft.theme, Theme::System, "System");
+            });
+            ui.end_row();
+            ui.label("Studio mode");
+            ui.checkbox(
+                &mut dlg.draft.studio_mode,
+                "Enable studio mode (preview + program)",
+            );
+            ui.end_row();
+        });
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(format!(
+            "Config folder: {}",
+            crate::persistence::config_dir().display()
+        ))
+        .weak(),
+    );
+}
+
+fn replay_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+    ui.heading("Replay Buffer");
+    let r = &mut dlg.draft.replay_buffer;
+    ui.checkbox(
+        &mut r.enabled,
+        "Start the replay buffer automatically when Recorder starts",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Maximum replay time");
+        ui.add(
+            egui::DragValue::new(&mut r.max_seconds)
+                .range(5..=3600)
+                .suffix(" s"),
+        );
+    });
+    ui.label(
+        RichText::new("The replay buffer keeps the last N seconds in memory; \"Save Replay\" writes them to the recording folder using the recording encoder settings.")
+            .weak(),
+    );
+}
+
+fn video_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+    let v = &mut dlg.draft.video;
+    ui.heading("Video");
+    egui::Grid::new("video_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Base (canvas) resolution");
+            res_editor(ui, "base_res", &mut v.base_width, &mut v.base_height);
+            ui.end_row();
+            ui.label("Output (scaled) resolution");
+            ui.horizontal(|ui| {
+                res_editor(ui, "out_res", &mut v.output_width, &mut v.output_height);
+                if ui.small_button("Same as base").clicked() {
+                    v.output_width = v.base_width;
+                    v.output_height = v.base_height;
+                }
+            });
+            ui.end_row();
+            ui.label("FPS");
+            ui.horizontal(|ui| {
+                for f in [24, 30, 48, 60] {
+                    ui.selectable_value(&mut v.fps, f, f.to_string());
+                }
+                ui.label("Custom:");
+                ui.add(egui::DragValue::new(&mut v.fps).range(1..=240));
+            });
+            ui.end_row();
+        });
+}
+
+fn res_editor(ui: &mut egui::Ui, id: &str, w: &mut u32, h: &mut u32) {
+    ui.horizontal(|ui| {
+        let custom = !RESOLUTIONS.contains(&(*w, *h));
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(if custom {
+                format!("{w}×{h} (custom)")
+            } else {
+                format!("{w}×{h}")
+            })
+            .show_ui(ui, |ui| {
+                for (rw, rh) in RESOLUTIONS {
+                    if ui
+                        .selectable_label(*w == *rw && *h == *rh, format!("{rw}×{rh}"))
+                        .clicked()
+                    {
+                        *w = *rw;
+                        *h = *rh;
+                    }
+                }
+            });
+        ui.add(egui::DragValue::new(w).range(16..=7680));
+        ui.label("×");
+        ui.add(egui::DragValue::new(h).range(16..=4320));
+    });
+}
+
+fn hotkeys_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
+    ui.heading("Hotkeys");
+    ui.label(RichText::new("Hotkeys work while the Recorder window is focused. Click a binding, then press the key combination (Esc cancels).").weak());
+    ui.add_space(6.0);
+    egui::Grid::new("hotkeys_grid")
+        .num_columns(3)
+        .spacing([12.0, 6.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for a in HotkeyAction::ALL {
+                ui.label(a.label());
+                let capturing = dlg.capture == Some(a);
+                let current = a.binding(&mut dlg.draft.hotkeys).clone();
+                let text = if capturing {
+                    RichText::new("Press keys…").color(theme::ACCENT)
+                } else if current.is_empty() {
+                    RichText::new("(none)").weak()
+                } else {
+                    RichText::new(current).monospace()
+                };
+                if ui
+                    .add_sized([180.0, 22.0], egui::Button::selectable(capturing, text))
+                    .clicked()
+                {
+                    dlg.capture = if capturing { None } else { Some(a) };
+                }
+                if ui.small_button("Clear").clicked() {
+                    a.binding(&mut dlg.draft.hotkeys).clear();
+                }
+                ui.end_row();
+            }
+        });
+}

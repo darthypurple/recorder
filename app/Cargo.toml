@@ -1,8 +1,32 @@
 [package]
 name = "recorder"
+description = "Recorder: an OBS-style recording and streaming studio"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "recorder"
+path = "src/main.rs"
 
 [dependencies]
 recorder-core.workspace = true
+recorder-capture.workspace = true
+recorder-audio.workspace = true
+recorder-compositor.workspace = true
+recorder-output.workspace = true
+recorder-music.workspace = true
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard", "links"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+rfd = "0.18"
+directories = "6"
+env_logger = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+open = "5"

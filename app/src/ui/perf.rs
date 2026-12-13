@@ -139,17 +139,20 @@ fn sampler(shared: &Mutex<Snapshot>, seen: &Mutex<Option<Instant>>) {
                 for (pid, p) in sys.processes() {
                     if !family.contains(pid) && p.parent().is_some_and(|pp| family.contains(&pp)) {
                         family.push(*pid);
-                        enc_count += 1;
-                        enc_mem += p.memory();
-                        enc_cpu += share(p.cpu_usage());
                         grew = true;
+                        // Only the encoders, not e.g. an Explorer window from "Open folder".
+                        if is_ffmpeg(p.name()) {
+                            enc_count += 1;
+                            enc_mem += p.memory();
+                            enc_cpu += share(p.cpu_usage());
+                        }
                     }
                 }
             }
         }
 
         // nvidia-smi takes ~50 ms; every other second is plenty.
-        let gpu = if has_smi != Some(false) && tick % 2 == 0 {
+        let gpu = if has_smi != Some(false) && tick.is_multiple_of(2) {
             let g = query_gpu();
             if has_smi.is_none() {
                 has_smi = Some(g.is_some());
@@ -202,6 +205,12 @@ fn sampler(shared: &Mutex<Snapshot>, seen: &Mutex<Option<Instant>>) {
         tick += 1;
         std::thread::sleep(SAMPLE_EVERY.saturating_sub(started.elapsed()));
     }
+}
+
+/// True for ffmpeg's process name ("ffmpeg.exe" on Windows, "ffmpeg" elsewhere).
+fn is_ffmpeg(name: &std::ffi::OsStr) -> bool {
+    let n = name.to_string_lossy().to_ascii_lowercase();
+    n == "ffmpeg" || n == "ffmpeg.exe"
 }
 
 fn query_gpu() -> Option<Gpu> {
@@ -290,11 +299,11 @@ pub fn page(ui: &mut egui::Ui, perf: &mut Perf, v: &VideoInfo) {
         ui.add_space(12.0);
 
         if s.at.is_none() {
-            ui.label(RichText::new("Taking the first reading…").weak());
+            ui.label(RichText::new("Taking the first readingâ€¦").weak());
             return;
         }
 
-        let mut cards: Vec<(&str, Box<dyn FnOnce(&mut egui::Ui) + '_>)> = Vec::new();
+        let mut cards: Vec<(&str, CardBody<'_>)> = Vec::new();
         cards.push(("Hug UI", Box::new(|ui| {
                 big(ui, &fmt_mem(s.app_mem + s.enc_mem), "memory in use");
                 row(ui, "App", &fmt_mem(s.app_mem));
@@ -338,7 +347,7 @@ pub fn page(ui: &mut egui::Ui, perf: &mut Perf, v: &VideoInfo) {
                         "Video memory",
                         &format!("{:.1} / {:.1} GB", g.mem_used_mb as f32 / 1024.0, g.mem_total_mb as f32 / 1024.0),
                     );
-                    row(ui, "Temperature", &format!("{:.0} °C", g.temp_c));
+                    row(ui, "Temperature", &format!("{:.0} Â°C", g.temp_c));
                     ui.label(RichText::new(&g.name).small().weak());
                     ui.add_space(4.0);
                     graph2(ui, &s.hist_gpu, &s.hist_enc, 100.0, "%");
@@ -366,8 +375,8 @@ pub fn page(ui: &mut egui::Ui, perf: &mut Perf, v: &VideoInfo) {
                 let skip_pct = if v.total > 0 { v.skipped as f64 * 100.0 / v.total as f64 } else { 0.0 };
                 row(ui, "Skipped (lag)", &format!("{} ({skip_pct:.1}%)", v.skipped))
                     .on_hover_text("Frames repeated because the PC could not build them in time");
-                row(ui, "Canvas", &format!("{}×{}", v.canvas.0, v.canvas.1));
-                row(ui, "Recorded at", &format!("{}×{}", v.output.0, v.output.1));
+                row(ui, "Canvas", &format!("{}Ã—{}", v.canvas.0, v.canvas.1));
+                row(ui, "Recorded at", &format!("{}Ã—{}", v.output.0, v.output.1));
                 row(ui, "Encoder", v.encoder);
         })));
 
@@ -391,6 +400,9 @@ pub fn page(ui: &mut egui::Ui, perf: &mut Perf, v: &VideoInfo) {
     });
 }
 
+/// What a card draws inside its frame.
+type CardBody<'a> = Box<dyn FnOnce(&mut egui::Ui) + 'a>;
+
 fn pct(used: u64, total: u64) -> f64 {
     if total == 0 {
         0.0
@@ -401,7 +413,7 @@ fn pct(used: u64, total: u64) -> f64 {
 
 /// One-line verdict for the header: the most pressing problem, if any.
 fn health(s: &Snapshot, v: &VideoInfo) -> (String, Color32) {
-    let warn = |m: &str| (format!("· {m}"), theme::WARN);
+    let warn = |m: &str| (format!("Â· {m}"), theme::WARN);
     if s.at.is_none() {
         return (String::new(), Color32::WHITE);
     }
@@ -410,7 +422,9 @@ fn health(s: &Snapshot, v: &VideoInfo) -> (String, Color32) {
             return warn("the encoder is dropping frames");
         }
     }
-    if v.fps + 1.0 < v.target_fps as f32 {
+    // The measured rate reads 0 for the first moment; judge it after ~2 s.
+    let warmed_up = v.total >= u64::from(v.target_fps) * 2;
+    if warmed_up && v.fps + 1.0 < v.target_fps as f32 {
         return warn("video is running below its frame rate");
     }
     if pct(s.sys_mem_used, s.sys_mem_total) > 90.0 {
@@ -429,7 +443,7 @@ fn health(s: &Snapshot, v: &VideoInfo) -> (String, Color32) {
         return warn("disk space is low");
     }
     (
-        "· everything is running smoothly".into(),
+        "Â· everything is running smoothly".into(),
         Color32::from_rgb(120, 220, 150),
     )
 }
@@ -486,18 +500,22 @@ fn graph(ui: &mut egui::Ui, data: &VecDeque<f32>, max: Option<f32>, col: Color32
     let top = max.unwrap_or_else(|| data.iter().copied().fold(1.0, f32::max) * 1.15);
     let pts = line(rect, data, top);
     if pts.len() > 1 {
-        let mut fill = pts.clone();
-        fill.push(pos2(pts[pts.len() - 1].x, rect.bottom()));
-        fill.push(pos2(pts[0].x, rect.bottom()));
-        p.add(egui::Shape::convex_polygon(
-            fill,
-            col.gamma_multiply(0.18),
-            Stroke::NONE,
-        ));
+        // The area under a line graph is not convex, so fill it one convex
+        // strip per segment.
+        let fill = col.gamma_multiply(0.18);
+        for w in pts.windows(2) {
+            let strip = vec![
+                w[0],
+                w[1],
+                pos2(w[1].x, rect.bottom()),
+                pos2(w[0].x, rect.bottom()),
+            ];
+            p.add(egui::Shape::convex_polygon(strip, fill, Stroke::NONE));
+        }
         p.add(egui::Shape::line(pts, Stroke::new(1.5, col)));
     }
     if let Some(last) = data.back() {
-        resp.on_hover_text(format!("Now {last:.0} {unit} · last {} s", data.len()));
+        resp.on_hover_text(format!("Now {last:.0} {unit} Â· last {} s", data.len()));
     }
 }
 
@@ -517,7 +535,7 @@ fn graph2(ui: &mut egui::Ui, whole: &VecDeque<f32>, part: &VecDeque<f32>, max: f
     }
     if let (Some(a), Some(b)) = (whole.back(), part.back()) {
         resp.on_hover_text(format!(
-            "Now {a:.0}{unit} (bright line {b:.0}{unit}) · last {} s",
+            "Now {a:.0}{unit} (bright line {b:.0}{unit}) Â· last {} s",
             whole.len()
         ));
     }
@@ -553,6 +571,16 @@ mod tests {
         assert_eq!((na.util, na.enc_util), (0.0, 0.0));
         assert!(parse_gpu("").is_none());
         assert!(parse_gpu("only, three, fields").is_none());
+    }
+
+    #[test]
+    fn counts_only_ffmpeg_as_encoders() {
+        use std::ffi::OsStr;
+        assert!(is_ffmpeg(OsStr::new("ffmpeg.exe")));
+        assert!(is_ffmpeg(OsStr::new("FFMPEG.EXE")));
+        assert!(is_ffmpeg(OsStr::new("ffmpeg")));
+        assert!(!is_ffmpeg(OsStr::new("explorer.exe")));
+        assert!(!is_ffmpeg(OsStr::new("ffprobe.exe")));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Windows screen/window capture via `xcap` (polling, ~30 fps).
+//! Windows screen/window capture via `xcap` (polling, ~60 fps).
 
 use std::time::{Duration, Instant};
 
@@ -6,7 +6,7 @@ use recorder_core::{DeviceInfo, SourceConfig, VideoSource};
 
 use crate::{ThreadCtx, ThreadedSource};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 pub fn list_displays() -> Vec<DeviceInfo> {
     match xcap::Monitor::all() {

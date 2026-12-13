@@ -315,7 +315,7 @@ impl RecorderApp {
             });
     }
 
-    fn canvas(&mut self, ui: &mut egui::Ui, tex: Option<TextureId>, interactive: bool) {
+    pub(super) fn canvas(&mut self, ui: &mut egui::Ui, tex: Option<TextureId>, interactive: bool) {
         let (bw, bh) = self.canvas_size();
         let avail = ui.available_size();
         let sense = if interactive {

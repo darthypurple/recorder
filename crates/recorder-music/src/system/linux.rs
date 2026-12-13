@@ -107,6 +107,7 @@ impl Backend {
             PlaybackCommand::PlayPause => "PlayPause",
             PlaybackCommand::Next => "Next",
             PlaybackCommand::Previous => "Previous",
+            other => anyhow::bail!("{other:?} is not supported for MPRIS players yet"),
         };
         conn.call_method(Some(id), OBJECT_PATH, Some(PLAYER_IFACE), method, &())
             .map_err(|e| anyhow::anyhow!("{method} on {id} failed: {e}"))?;
@@ -208,6 +209,9 @@ pub(crate) fn snapshot_from_props(name: &str, identity: &str, props: &HashMap<St
         playing: status == "Playing",
         position: props.get("Position").and_then(|v| value_i64(v)).map(micros).unwrap_or_default(),
         length: meta.get("mpris:length").and_then(value_i64).filter(|&l| l > 0).map(micros),
+        shuffle: None,
+        repeat: None,
+        volume: None,
     };
     PlayerSnapshot { id: name.to_string(), identity: identity.to_string(), extra_match: url, track }
 }

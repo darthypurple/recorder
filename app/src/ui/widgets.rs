@@ -37,10 +37,12 @@ pub fn upload_frame(
 pub fn dock(ui: &mut egui::Ui, rect: egui::Rect, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     let visuals = ui.visuals().clone();
     let painter = ui.painter_at(rect);
-    let header_h = 24.0;
+    let header_h = 28.0;
+    // Modern card: gently rounded corners on the box and its header.
+    const R: u8 = 10;
     painter.rect(
         rect,
-        6.0,
+        R,
         visuals.extreme_bg_color,
         visuals.widgets.noninteractive.bg_stroke,
         egui::StrokeKind::Inside,
@@ -49,23 +51,23 @@ pub fn dock(ui: &mut egui::Ui, rect: egui::Rect, title: &str, body: impl FnOnce(
     painter.rect_filled(
         header.shrink(1.0),
         egui::CornerRadius {
-            nw: 5,
-            ne: 5,
+            nw: R - 1,
+            ne: R - 1,
             sw: 0,
             se: 0,
         },
         visuals.faint_bg_color,
     );
     painter.text(
-        header.left_center() + egui::vec2(8.0, 0.0),
+        header.left_center() + egui::vec2(14.0, 0.0),
         egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(13.5),
         visuals.strong_text_color(),
     );
     let body_rect = egui::Rect::from_min_max(
-        rect.min + egui::vec2(6.0, header_h + 6.0),
-        rect.max - egui::vec2(6.0, 6.0),
+        rect.min + egui::vec2(10.0, header_h + 6.0),
+        rect.max - egui::vec2(10.0, 10.0),
     );
     if body_rect.width() <= 0.0 || body_rect.height() <= 0.0 {
         return;

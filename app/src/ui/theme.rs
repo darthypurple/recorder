@@ -165,6 +165,7 @@ pub fn has_logo_font() -> bool {
 
 /// Cambria Math (face 1 of cambria.ttc, shipped with Windows) has the
 /// double-struck alphabet. It is read from the system, not bundled.
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn add_logo_font(fonts: &mut egui::FontDefinitions) {
     #[cfg(windows)]
     {

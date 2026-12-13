@@ -39,7 +39,7 @@ pub struct SimpleState {
 
 /// "30 s", "2 min".
 fn len_label(secs: u32) -> String {
-    if secs >= 60 && secs % 60 == 0 {
+    if secs >= 60 && secs.is_multiple_of(60) {
         format!("{} min", secs / 60)
     } else {
         format!("{secs} s")

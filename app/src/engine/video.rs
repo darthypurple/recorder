@@ -103,6 +103,7 @@ pub fn run(shared: Arc<Shared>) {
     let mut last: Option<LastRender> = None;
     let mut fps_window = (Instant::now(), 0u32);
     let mut render_acc = (Duration::ZERO, 0u32);
+    let mut seen: Option<(Arc<SceneCollection>, Arc<recorder_core::Settings>)> = None;
 
     while !shared.shutdown.load(Ordering::Relaxed) {
         let settings = shared.settings.read().clone();
@@ -123,6 +124,24 @@ pub fn run(shared: Arc<Shared>) {
         if shared.shutdown.load(Ordering::Relaxed) {
             break;
         }
+        // A recording that captures the screen on the graphics card can't follow
+        // scene changes: tell the user when one happens.
+        {
+            let now = (shared.collection.read().clone(), shared.settings.read().clone());
+            let changed = seen.as_ref().is_some_and(|(c, s)| !Arc::ptr_eq(c, &now.0) || !Arc::ptr_eq(s, &now.1));
+            seen = Some(now);
+            if changed {
+                super::outputs::check_gpu_scene(&shared);
+            }
+        }
+        // Nobody needs a picture (the window is hidden and every output captures
+        // on the graphics card, or nothing records): skip capturing and drawing.
+        // Sources stop capturing when they're not asked for frames.
+        if !shared.frames_wanted() {
+            k += 1;
+            continue;
+        }
+
         let t0 = Instant::now();
         let pts = base_pts + Duration::from_secs_f64(k as f64 * interval);
 
@@ -231,7 +250,7 @@ pub fn run(shared: Arc<Shared>) {
         let mut out = None;
         {
             let outputs = shared.outputs.lock();
-            if !outputs.is_empty() {
+            if outputs.wants_frames() {
                 let mut f = output_frame(&cur.program, &mut cur.scaled, ow, oh);
                 f.pts = pts;
                 outputs.push_video(&f);
@@ -250,7 +269,7 @@ pub fn run(shared: Arc<Shared>) {
             let missing = (behind - k).min(fps as u64 * 2);
             let outputs = shared.outputs.lock();
             for i in 0..missing {
-                if let (false, Some(out)) = (outputs.is_empty(), &out) {
+                if let Some(out) = &out {
                     let mut dup = out.clone();
                     dup.pts = base_pts + Duration::from_secs_f64((k + i) as f64 * interval);
                     outputs.push_video(&dup);

@@ -3,6 +3,8 @@
 use anyhow::{bail, Result};
 use recorder_core::{AudioFormat, Container, EncoderSettings, RateControl, VideoEncoder, VideoSettings};
 
+use crate::VideoInput;
+
 /// Which kind of output the arguments are for. Affects tuning and muxer flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
@@ -71,12 +73,24 @@ pub(crate) fn nvenc_input_args(gpu: bool) -> &'static [&'static str] {
     }
 }
 
+/// Frames captured on the graphics card (`ddagrab`) go to NVENC as they are; it
+/// converts them to limited-range BT.601 itself. The frames say "full-range RGB",
+/// which would end up in the file's labels, so they are relabelled to match.
+pub(crate) const DESKTOP_NVENC_ARGS: &[&str] =
+    &["-vf", "setparams=range=tv:colorspace=smpte170m:color_primaries=smpte170m:color_trc=smpte170m"];
+
+/// ffmpeg's own GPU screen capture of Desktop Duplication output `index`.
+pub(crate) fn desktop_capture_source(index: u32, fps: u32, show_cursor: bool) -> String {
+    format!("ddagrab=output_idx={index}:framerate={}:draw_mouse={}", fps.max(1), u8::from(show_cursor))
+}
+
 fn k(kbps: u32) -> String {
     format!("{kbps}k")
 }
 
 /// Video encoder options (codec, rate control, preset, GOP, pixel format).
-pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: Purpose) -> Vec<String> {
+/// `desktop`: the frames come from ffmpeg's GPU screen capture (NVENC only).
+pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: Purpose, desktop: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
     let br = enc.bitrate_kbps.max(100);
@@ -119,7 +133,11 @@ pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: 
                     push(&["-rc", "vbr", "-b:v", &k(br), "-maxrate", &k(br * 3 / 2), "-bufsize", &k(br * 2)])
                 }
             }
-            push(nvenc_input_args(crate::gpu_colour_conversion()));
+            if desktop {
+                push(DESKTOP_NVENC_ARGS);
+            } else {
+                push(nvenc_input_args(crate::gpu_colour_conversion()));
+            }
         }
         c if c.ends_with("_qsv") => {
             push(&["-c:v", codec, "-preset", "veryfast"]);
@@ -203,10 +221,15 @@ pub(crate) fn stream_muxer_args(url: &str) -> Vec<String> {
 /// Common leading options + the inputs (raw RGBA video on stdin, then one f32le audio
 /// input per entry of `audio_urls`) + the stream mapping (video, then the audio tracks
 /// in order).
-pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str, audio_urls: &[String]) -> Vec<String> {
+pub(crate) fn input_args(
+    video: &VideoSettings,
+    input: &VideoInput,
+    audio: AudioFormat,
+    codec: &str,
+    audio_urls: &[String],
+) -> Vec<String> {
     let mut a: Vec<String> = [
         "-hide_banner",
-        "-nostdin",
         "-loglevel",
         "warning",
         "-nostats",
@@ -217,24 +240,37 @@ pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str,
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if *input == VideoInput::Frames {
+        // A screen capture never ends by itself, so those outputs are stopped by
+        // typing q on stdin; frames from the pipe end with the pipe.
+        a.insert(1, "-nostdin".into());
+    }
     a.extend(pre_input_args(codec));
     // All inputs are raw with their format given explicitly, so skip stream analysis.
     // Older ffmpeg (6/7) otherwise spends seconds probing the real-time audio sockets
     // without reading stdin, which stalls the video writer and drops frames.
     let no_probe = || ["-probesize".to_string(), "32".into(), "-analyzeduration".into(), "0".into()];
-    a.extend(no_probe());
-    a.extend([
-        "-f".to_string(),
-        "rawvideo".into(),
-        "-pix_fmt".into(),
-        "rgba".into(),
-        "-s".into(),
-        format!("{}x{}", video.output_width, video.output_height),
-        "-framerate".into(),
-        video.fps.max(1).to_string(),
-        "-i".into(),
-        "pipe:0".into(),
-    ]);
+    match input {
+        VideoInput::Frames => {
+            a.extend(no_probe());
+            a.extend([
+                "-f".to_string(),
+                "rawvideo".into(),
+                "-pix_fmt".into(),
+                "rgba".into(),
+                "-s".into(),
+                format!("{}x{}", video.output_width, video.output_height),
+                "-framerate".into(),
+                video.fps.max(1).to_string(),
+                "-i".into(),
+                "pipe:0".into(),
+            ]);
+        }
+        VideoInput::Desktop { output_index, show_cursor } => {
+            let src = desktop_capture_source(*output_index, video.fps, *show_cursor);
+            a.extend(["-f".to_string(), "lavfi".into(), "-i".into(), src]);
+        }
+    }
     for url in audio_urls {
         a.extend(no_probe());
         a.extend([
@@ -298,7 +334,7 @@ mod tests {
     #[test]
     fn x264_quality_record() {
         let enc = EncoderSettings::default();
-        let a = video_args(&enc, "libx264", 30, Purpose::Record);
+        let a = video_args(&enc, "libx264", 30, Purpose::Record, false);
         assert!(has_pair(&a, "-c:v", "libx264"));
         assert!(has_pair(&a, "-preset", "veryfast"));
         assert!(has_pair(&a, "-crf", "20"));
@@ -310,7 +346,7 @@ mod tests {
     #[test]
     fn x264_cbr_stream() {
         let enc = EncoderSettings { rate_control: RateControl::Cbr, bitrate_kbps: 4500, ..Default::default() };
-        let a = video_args(&enc, "libx264", 60, Purpose::Stream);
+        let a = video_args(&enc, "libx264", 60, Purpose::Stream, false);
         assert!(has_pair(&a, "-b:v", "4500k"));
         assert!(has_pair(&a, "-maxrate", "4500k"));
         assert!(has_pair(&a, "-bufsize", "9000k"));
@@ -321,21 +357,38 @@ mod tests {
     #[test]
     fn hardware_and_av1() {
         let enc = EncoderSettings::default();
-        let v = video_args(&enc, "h264_vaapi", 30, Purpose::Record);
+        let v = video_args(&enc, "h264_vaapi", 30, Purpose::Record, false);
         assert!(has_pair(&v, "-vf", "format=nv12,hwupload"));
         assert!(has_pair(&v, "-qp", "20"));
         assert_eq!(pre_input_args("h264_vaapi")[0], "-vaapi_device");
         assert!(pre_input_args("libx264").is_empty());
         assert!(has_pair(&nvenc_input_args(true).iter().map(|s| s.to_string()).collect::<Vec<_>>(), "-vf", "hwupload_cuda,scale_cuda=format=nv12"));
         assert!(has_pair(&nvenc_input_args(false).iter().map(|s| s.to_string()).collect::<Vec<_>>(), "-pix_fmt", "yuv420p"));
-        let n = video_args(&enc, "hevc_nvenc", 30, Purpose::Record);
+        let n = video_args(&enc, "hevc_nvenc", 30, Purpose::Record, false);
         assert!(has_pair(&n, "-preset", "p4"));
         assert!(has_pair(&n, "-cq", "20"));
-        let s = video_args(&enc, "libsvtav1", 30, Purpose::Record);
+        let s = video_args(&enc, "libsvtav1", 30, Purpose::Record, false);
         assert!(has_pair(&s, "-preset", "8"));
         assert!(has_pair(&s, "-crf", "20"));
-        let r = video_args(&enc, "libx264", 30, Purpose::Replay);
+        let r = video_args(&enc, "libx264", 30, Purpose::Replay, false);
         assert!(has_pair(&r, "-force_key_frames", "expr:gte(t,n_forced*2)"));
+    }
+
+    #[test]
+    fn desktop_capture_input() {
+        let v = VideoSettings { output_width: 1920, output_height: 1080, fps: 60, ..Default::default() };
+        let input = VideoInput::Desktop { output_index: 1, show_cursor: true };
+        let a = input_args(&v, &input, AudioFormat::default(), "h264_nvenc", &["tcp://127.0.0.1:5".into()]);
+        assert!(has_pair(&a, "-f", "lavfi"));
+        assert!(has_pair(&a, "-i", "ddagrab=output_idx=1:framerate=60:draw_mouse=1"));
+        assert!(!a.iter().any(|x| x == "pipe:0"), "nothing is piped in");
+        assert!(has_pair(&a, "-map", "0:v:0") && has_pair(&a, "-map", "1:a:0"));
+        assert!(!a.iter().any(|x| x == "-nostdin"), "stopped with q on stdin");
+
+        let enc = EncoderSettings::default();
+        let n = video_args(&enc, "h264_nvenc", 60, Purpose::Record, true);
+        assert!(has_pair(&n, "-vf", DESKTOP_NVENC_ARGS[1]));
+        assert!(!n.iter().any(|x| x.contains("hwupload") || x == "-pix_fmt"), "{n:?}");
     }
 
     #[test]
@@ -354,7 +407,7 @@ mod tests {
     #[test]
     fn inputs() {
         let v = VideoSettings { output_width: 320, output_height: 240, fps: 30, ..Default::default() };
-        let a = input_args(&v, AudioFormat::default(), "libx264", &["tcp://127.0.0.1:5".into()]);
+        let a = input_args(&v, &VideoInput::Frames, AudioFormat::default(), "libx264", &["tcp://127.0.0.1:5".into()]);
         assert!(has_pair(&a, "-s", "320x240"));
         assert!(has_pair(&a, "-i", "pipe:0"));
         assert!(has_pair(&a, "-i", "tcp://127.0.0.1:5"));
@@ -368,7 +421,7 @@ mod tests {
     fn multi_track_inputs() {
         let v = VideoSettings { output_width: 320, output_height: 240, fps: 30, ..Default::default() };
         let urls: Vec<String> = (1..=3).map(|p| format!("tcp://127.0.0.1:{p}")).collect();
-        let a = input_args(&v, AudioFormat::default(), "libx264", &urls);
+        let a = input_args(&v, &VideoInput::Frames, AudioFormat::default(), "libx264", &urls);
         // Every input (video + 3 audio) gets the no-probe options right before it.
         assert_eq!(a.iter().filter(|s| *s == "-probesize").count(), 4);
         assert_eq!(a.iter().filter(|s| *s == "-analyzeduration").count(), 4);

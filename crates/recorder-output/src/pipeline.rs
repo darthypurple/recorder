@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -90,6 +90,15 @@ struct Shared {
     audio_pushed: Vec<AtomicU64>,
     /// Lag (in samples) after which a silent track is padded to catch up.
     max_track_lag: u64,
+    /// ffmpeg captures the picture itself, starting only once it is running: audio
+    /// queued before ffmpeg connected is dropped so sound and picture start together.
+    live_audio: bool,
+    /// With `live_audio`: how many samples per track to drop, fixed when the first
+    /// audio connection is made (`u64::MAX` until then).
+    audio_start: AtomicU64,
+    /// Audio writers that have finished (closed their connection).
+    audio_closed: AtomicUsize,
+    tracks: usize,
     stopping: AtomicBool,
     pause: Mutex<PauseState>,
     progress: Mutex<Progress>,
@@ -129,10 +138,13 @@ pub(crate) struct Pipeline {
 impl Pipeline {
     /// Spawn ffmpeg with `tracks` (at least 1) audio inputs. `build_args(audio_urls)`
     /// returns the complete argument list; `audio_urls[i]` is track `i`'s input.
+    /// `live_audio`: ffmpeg captures the picture itself (no `push_video`), so audio
+    /// starts when ffmpeg is ready rather than when the output was created.
     pub(crate) fn spawn(
         video: &VideoSettings,
         audio: AudioFormat,
         tracks: usize,
+        live_audio: bool,
         build_args: impl FnOnce(&[String]) -> Vec<String>,
     ) -> Result<Self> {
         if video.output_width == 0 || video.output_height == 0 || video.fps == 0 {
@@ -173,6 +185,10 @@ impl Pipeline {
             pending_silence: (0..tracks).map(|_| AtomicU64::new(0)).collect(),
             audio_pushed: (0..tracks).map(|_| AtomicU64::new(0)).collect(),
             max_track_lag: (audio.sample_rate as u64 * audio.channels as u64) * MAX_TRACK_LAG_MS / 1000,
+            live_audio,
+            audio_start: AtomicU64::new(u64::MAX),
+            audio_closed: AtomicUsize::new(0),
+            tracks,
             stopping: AtomicBool::new(false),
             pause: Mutex::new(PauseState::default()),
             progress: Mutex::new(Progress::default()),
@@ -317,9 +333,11 @@ impl Pipeline {
                 }
             }
         }
+        // Frames ffmpeg captures itself are only known from its progress reports.
+        let frames = written.max(prog.encoded_frames);
         OutputStats {
-            duration: Duration::from_secs_f64(written as f64 / s.fps as f64),
-            frames: written.max(prog.encoded_frames),
+            duration: Duration::from_secs_f64(frames as f64 / s.fps as f64),
+            frames,
             dropped: s.dropped.load(Ordering::Relaxed),
             bitrate_kbps: prog.bitrate_kbps,
             bytes: prog.bytes,
@@ -417,6 +435,16 @@ fn video_writer(s: Arc<Shared>, mut stdin: ChildStdin, rx: Receiver<VideoMsg>) {
         s.written.store(written, Ordering::Relaxed);
         last = Some(msg.data);
     }
+    if s.live_audio {
+        // ffmpeg captures the picture itself and would never stop: once the audio
+        // is all sent, ask it to finish the file.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while s.audio_closed.load(Ordering::SeqCst) < s.tracks && s.exit.lock().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = stdin.write_all(b"q");
+        let _ = stdin.flush();
+    }
     drop(stdin);
 }
 
@@ -451,9 +479,18 @@ fn audio_writer(s: Arc<Shared>, track: usize, listener: TcpListener, rx: Receive
         if s.exit.lock().is_none() {
             s.set_error(format!("ffmpeg never connected to audio input {track}"));
         }
+        s.audio_closed.fetch_add(1, Ordering::SeqCst);
         return;
     };
     drop(listener);
+    // Audio queued before ffmpeg was ready to capture the picture is dropped. The
+    // first track to connect fixes the amount for all, so the tracks stay in step.
+    let mut skip = 0;
+    if s.live_audio {
+        let now = s.audio_pushed[track].load(Ordering::Relaxed);
+        let _ = s.audio_start.compare_exchange(u64::MAX, now, Ordering::SeqCst, Ordering::SeqCst);
+        skip = s.audio_start.load(Ordering::SeqCst) as usize;
+    }
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let samples = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -462,14 +499,22 @@ fn audio_writer(s: Arc<Shared>, track: usize, listener: TcpListener, rx: Receive
             Err(RecvTimeoutError::Timeout) => Vec::new(),
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        let silence = s.pending_silence[track].swap(0, Ordering::Relaxed) as usize;
+        let mut silence = s.pending_silence[track].swap(0, Ordering::Relaxed) as usize;
+        let mut samples = samples.as_slice();
+        if skip > 0 {
+            let n = skip.min(silence);
+            silence -= n;
+            let m = (skip - n).min(samples.len());
+            samples = &samples[m..];
+            skip -= n + m;
+        }
         if samples.is_empty() && silence == 0 {
             continue;
         }
         bytes.clear();
         bytes.resize(silence * 4, 0);
         bytes.reserve(samples.len() * 4);
-        for v in &samples {
+        for v in samples {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         if conn.write_all(&bytes).is_err() {
@@ -481,6 +526,7 @@ fn audio_writer(s: Arc<Shared>, track: usize, listener: TcpListener, rx: Receive
     }
     let _ = conn.flush();
     let _ = conn.shutdown(std::net::Shutdown::Write);
+    s.audio_closed.fetch_add(1, Ordering::SeqCst);
 }
 
 fn parse_bitrate(v: &str) -> Option<f64> {

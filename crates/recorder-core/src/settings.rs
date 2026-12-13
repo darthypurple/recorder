@@ -142,6 +142,10 @@ pub struct RecordingSettings {
     /// Record each audio source to its own named track (track 1 is always the
     /// full mix), so they can be edited separately afterwards.
     pub separate_audio_tracks: bool,
+    /// Fast GPU recording: when the picture is one whole monitor at the canvas
+    /// size and the encoder is NVENC, let ffmpeg capture the monitor on the
+    /// graphics card instead of going through the compositor.
+    pub gpu_capture: bool,
 }
 
 impl Default for RecordingSettings {
@@ -155,6 +159,7 @@ impl Default for RecordingSettings {
             filename_format: "%Y-%m-%d %H-%M-%S".into(),
             encoder: EncoderSettings::default(),
             separate_audio_tracks: true,
+            gpu_capture: true,
         }
     }
 }

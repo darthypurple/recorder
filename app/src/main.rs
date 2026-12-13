@@ -22,7 +22,11 @@ fn main() -> eframe::Result {
     log::info!("compositor uses {workers} worker threads");
     // Find out now (it takes a moment) whether recordings can convert colours
     // on the graphics card, so the first recording starts without waiting.
-    std::thread::spawn(recorder_output::gpu_colour_conversion);
+    std::thread::spawn(|| {
+        recorder_output::gpu_colour_conversion();
+        // Likewise whether recordings can capture the screen on the graphics card.
+        recorder_output::desktop_capture_works();
+    });
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

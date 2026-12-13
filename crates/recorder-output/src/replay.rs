@@ -17,13 +17,15 @@ use recorder_core::{AudioBuffer, VideoFrame};
 
 use crate::args::{self, Purpose};
 use crate::pipeline::{ffmpeg_command, Pipeline};
-use crate::{resolve_codec, OutputConfig, OutputStats};
+use crate::{resolve_codec, OutputConfig, OutputStats, VideoInput};
 
 const SEGMENT_SEC: u32 = 2;
 const TS_PACKET: usize = 188;
 
 pub struct ReplayBuffer {
     pipe: Pipeline,
+    /// ffmpeg captures the screen itself; `push_video` is ignored.
+    desktop: bool,
     dir: PathBuf,
     max_seconds: u32,
     /// Audio track names (MPEG-TS segments cannot store titles; applied on save).
@@ -60,10 +62,15 @@ impl ReplayBuffer {
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let pattern = dir.join("seg%08d.ts").to_string_lossy().into_owned();
 
+        let desktop = cfg.video_input != VideoInput::Frames;
+        if desktop && !codec.ends_with("_nvenc") {
+            let _ = fs::remove_dir_all(&dir);
+            bail!("GPU screen capture needs an NVENC encoder, not {codec}");
+        }
         let tracks = cfg.audio_tracks.clone();
-        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, tracks.len(), |audio_urls| {
-            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_urls);
-            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, Purpose::Replay));
+        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, tracks.len(), desktop, |audio_urls| {
+            let mut a = args::input_args(&cfg.video, &cfg.video_input, cfg.audio, codec, audio_urls);
+            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, Purpose::Replay, desktop));
             a.extend(args::audio_args(&cfg.encoder));
             a.extend(
                 [
@@ -114,11 +121,19 @@ impl ReplayBuffer {
             })?
         };
 
-        Ok(Self { pipe, dir, max_seconds, tracks, lock, stop_flag, pruner: Some(pruner) })
+        Ok(Self { pipe, desktop, dir, max_seconds, tracks, lock, stop_flag, pruner: Some(pruner) })
+    }
+
+    /// Whether this buffer takes frames from `push_video` (false when ffmpeg
+    /// captures the screen itself).
+    pub fn wants_frames(&self) -> bool {
+        !self.desktop
     }
 
     pub fn push_video(&self, f: &VideoFrame) {
-        self.pipe.push_video(f);
+        if !self.desktop {
+            self.pipe.push_video(f);
+        }
     }
 
     /// Queue audio for track 0 (the mix).

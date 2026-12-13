@@ -18,7 +18,7 @@ mod linux;
 #[cfg(windows)]
 mod windows_cap;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -106,6 +106,27 @@ pub fn forget_screen_choice(id: recorder_core::SourceId) {
     let _ = id;
 }
 
+/// A monitor as the graphics card's own screen capture sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuOutput {
+    /// Output number on the default graphics adapter (ffmpeg `ddagrab`'s `output_idx`).
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Where the graphics card can capture `monitor` (a `list_displays` id; None =
+/// primary) without the picture passing through the CPU. Windows only.
+pub fn gpu_output(monitor: Option<&str>) -> Option<GpuOutput> {
+    #[cfg(windows)]
+    return windows_cap::gpu_output(monitor);
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
 /// Camera devices (V4L2 nodes on Linux, DirectShow devices on Windows).
 pub fn list_webcams() -> Vec<DeviceInfo> {
     ffmpeg::list_webcams()
@@ -167,11 +188,25 @@ pub(crate) struct ThreadCtx {
     pub slot: FrameSlot,
     pub stop: Arc<AtomicBool>,
     pub start: Instant,
+    /// When a frame was last asked for (ms after `start`).
+    pub read_at: Arc<AtomicU64>,
 }
+
+/// A capture that nobody has asked for a frame for this long may stop
+/// capturing until it is asked again.
+const IDLE_AFTER_MS: u64 = 1000;
 
 impl ThreadCtx {
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Whether frames were asked for recently. Expensive captures pause while
+    /// they are not (the window is hidden and no recording needs them).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn wanted(&self) -> bool {
+        let now = self.start.elapsed().as_millis() as u64;
+        now.saturating_sub(self.read_at.load(Ordering::Relaxed)) < IDLE_AFTER_MS
     }
 
     /// Publish a packed RGBA frame.
@@ -221,6 +256,7 @@ impl ThreadedSource {
             slot: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
             start: Instant::now(),
+            read_at: Arc::new(AtomicU64::new(0)),
         };
         let thread_ctx = ctx.clone();
         let handle = std::thread::Builder::new()
@@ -242,6 +278,7 @@ impl ThreadedSource {
 
 impl VideoSource for ThreadedSource {
     fn latest_frame(&mut self) -> Option<VideoFrame> {
+        self.ctx.read_at.store(self.ctx.start.elapsed().as_millis() as u64, Ordering::Relaxed);
         self.ctx.slot.lock().clone()
     }
 }

@@ -5,7 +5,9 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use recorder_core::{AudioBuffer, AudioFormat, Container, EncoderSettings, VideoEncoder, VideoFrame, VideoSettings};
-use recorder_output::{best_encoder, encoder_works, Output, OutputConfig, OutputTarget, ReplayBuffer};
+use recorder_output::{
+    best_encoder, desktop_capture_works, encoder_works, Output, OutputConfig, OutputTarget, ReplayBuffer, VideoInput,
+};
 
 const W: u32 = 320;
 const H: u32 = 240;
@@ -19,6 +21,7 @@ fn config(target: OutputTarget, container: Container) -> OutputConfig {
         video: VideoSettings { base_width: W, base_height: H, output_width: W, output_height: H, fps: FPS },
         audio: AudioFormat::default(),
         audio_tracks: Vec::new(),
+        video_input: VideoInput::Frames,
     }
 }
 
@@ -391,4 +394,91 @@ fn nvenc_records_with_correct_colours() {
         }
     }
     check_media(&path, 2.5, 0.2);
+}
+
+/// A recording of the primary monitor captured by ffmpeg on the graphics card,
+/// with the audio still coming from `push_audio`. None when this PC cannot.
+fn desktop_config(path: &Path, container: Container) -> Option<OutputConfig> {
+    if !desktop_capture_works() {
+        eprintln!("skipped: no GPU screen capture with NVENC here");
+        return None;
+    }
+    let out = recorder_capture::gpu_output(None)?;
+    let mut cfg = config(OutputTarget::File(path.to_path_buf()), container);
+    cfg.encoder = EncoderSettings { encoder: VideoEncoder::NvencH264, ..Default::default() };
+    cfg.video = VideoSettings {
+        base_width: out.width,
+        base_height: out.height,
+        output_width: out.width,
+        output_height: out.height,
+        fps: FPS,
+    };
+    cfg.video_input = VideoInput::Desktop { output_index: out.index, show_cursor: true };
+    Some(cfg)
+}
+
+fn video_info(path: &Path) -> String {
+    ffprobe(path, &["-select_streams", "v", "-show_entries", "stream=codec_name,width,height,color_range,color_space", "-of", "csv=p=0"])
+}
+
+#[test]
+fn desktop_capture_records_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("desktop.mp4");
+    let Some(cfg) = desktop_config(&path, Container::Mp4) else { return };
+    let (w, h) = (cfg.video.output_width, cfg.video.output_height);
+    let out = Output::start(cfg).unwrap();
+    assert!(!out.wants_frames());
+    feed(3.0, |f| out.push_video(f), |a| out.push_audio(a));
+    let stats = out.stats();
+    assert!(stats.error.is_none(), "{:?}", stats.error);
+    out.stop().unwrap();
+    assert_eq!(video_info(&path), format!("h264,{w},{h},tv,smpte170m"));
+    // Audio is aligned to when the capture started, so the two run the same length.
+    check_media(&path, 3.0, 0.4);
+}
+
+#[test]
+fn desktop_capture_pause_joins_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused.mkv");
+    let Some(mut cfg) = desktop_config(&path, Container::Mkv) else { return };
+    cfg.audio_tracks = vec!["Mix".into(), "Mic".into()];
+    let out = Output::start(cfg).unwrap();
+    let both = |a: &AudioBuffer| {
+        out.push_audio(a);
+        out.push_audio_track(1, a);
+    };
+    feed(2.0, |_| {}, both);
+    out.pause(true);
+    let paused_at = out.stats().duration;
+    feed(1.5, |_| {}, both); // not recorded
+    assert_eq!(out.stats().duration, paused_at, "duration does not grow while paused");
+    out.pause(false);
+    feed(2.0, |_| {}, both);
+    assert!(out.stats().error.is_none(), "{:?}", out.stats().error);
+    out.stop().unwrap();
+
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["paused.mkv"], "parts are removed after joining");
+    check_media(&path, 4.0, 0.6);
+    let names: Vec<_> = audio_tracks(&path).into_iter().map(|t| t.0).collect();
+    assert_eq!(names, ["Mix", "Mic"]);
+}
+
+#[test]
+fn desktop_capture_replay_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(cfg) = desktop_config(&dir.path().join("x"), Container::Mkv) else { return };
+    let rb = ReplayBuffer::start(cfg, 4).unwrap();
+    assert!(!rb.wants_frames());
+    feed(5.0, |_| {}, |a| rb.push_audio(a));
+    let path = dir.path().join("replay.mp4");
+    rb.save(&path).unwrap();
+    rb.stop().unwrap();
+    // Saved through MPEG-TS segments, which keep only the H.264 stream's own
+    // label: bt470bg there, the same BT.601 colours as smpte170m.
+    let info = video_info(&path);
+    assert!(info.ends_with("tv,smpte170m") || info.ends_with("tv,bt470bg"), "{info}");
+    check_media(&path, 4.5, 1.6);
 }

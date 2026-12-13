@@ -7,6 +7,7 @@
 
 mod audio;
 mod control;
+mod gpu_capture;
 mod outputs;
 mod sources;
 mod video;
@@ -139,10 +140,27 @@ pub struct Shared {
     pub(crate) events: Sender<EngineEvent>,
     /// Common time origin for audio and video timestamps.
     pub(crate) epoch: Instant,
+    /// Until when (ms after `epoch`) someone wants rendered pictures although
+    /// no output needs them: the visible window's preview, a screenshot.
+    frames_wanted_until: AtomicU64,
     pub(crate) music: Arc<MusicService>,
 }
 
 impl Shared {
+    /// Keep rendering (and capturing) for at least `dur` even if no output
+    /// needs frames.
+    pub(crate) fn want_frames(&self, dur: Duration) {
+        let until = (self.epoch.elapsed() + dur).as_millis() as u64;
+        self.frames_wanted_until.fetch_max(until, Ordering::Relaxed);
+    }
+
+    /// Whether the video loop must render: an output takes frames, or someone
+    /// asked for pictures recently.
+    pub(crate) fn frames_wanted(&self) -> bool {
+        self.outputs.lock().wants_frames()
+            || self.frames_wanted_until.load(Ordering::Relaxed) > self.epoch.elapsed().as_millis() as u64
+    }
+
     pub(crate) fn event(&self, level: EventLevel, text: impl Into<String>) {
         let text = text.into();
         match level {
@@ -184,6 +202,7 @@ impl Engine {
             shutdown: AtomicBool::new(false),
             events: ev_tx,
             epoch: Instant::now(),
+            frames_wanted_until: AtomicU64::new(0),
             music,
         });
         let control = {
@@ -231,6 +250,13 @@ impl Engine {
 
     pub fn frames(&self) -> Frames {
         self.shared.frames.lock().clone()
+    }
+
+    /// The window is on screen: keep the picture coming for a second. Without
+    /// these calls (window minimized or covered) the engine stops capturing and
+    /// drawing whatever no recording needs.
+    pub fn want_frames(&self) {
+        self.shared.want_frames(Duration::from_secs(1));
     }
 
     pub fn poll_events(&self) -> Vec<EngineEvent> {
@@ -282,6 +308,28 @@ mod tests {
     use super::*;
     use recorder_core::{MusicSettings, SceneItem, SourceConfig, SourceKind};
 
+    /// With the window hidden and nothing recording, nothing is captured or
+    /// drawn; asking for frames (as the visible window does) starts it.
+    #[test]
+    fn draws_only_when_someone_needs_pictures() {
+        let mut collection = SceneCollection::default();
+        let src = SourceConfig {
+            id: SourceId::new(),
+            name: "bars".into(),
+            kind: SourceKind::TestPattern { width: 64, height: 36 },
+        };
+        collection.scenes[0].items.push(SceneItem::new(src.id));
+        collection.sources.push(src);
+        let music = Arc::new(MusicService::new(MusicSettings::default()));
+        let mut engine = Engine::start(&Settings::default(), &collection, music);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(engine.frames().program.is_none(), "drew with nobody looking");
+        engine.want_frames();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(engine.frames().program.is_some(), "no picture once asked");
+        engine.shutdown(Duration::from_secs(5));
+    }
+
     /// End-to-end: test pattern → compositor → ffmpeg recording on disk.
     #[test]
     fn records_test_pattern() {
@@ -322,6 +370,8 @@ mod tests {
         collection.sources.push(src);
         let music = Arc::new(MusicService::new(MusicSettings::default()));
         let mut engine = Engine::start(&settings, &collection, music);
+        // As the visible window does: without it nothing is drawn until an output needs it.
+        engine.want_frames();
         std::thread::sleep(Duration::from_millis(500));
         assert!(
             engine.frames().program.is_some(),

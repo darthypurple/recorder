@@ -3425,6 +3425,7 @@ dependencies = [
  "log",
  "open",
  "parking_lot",
+ "raw-window-handle",
  "recorder-audio",
  "recorder-capture",
  "recorder-compositor",
@@ -3467,6 +3468,7 @@ dependencies = [
  "pipewire",
  "recorder-core",
  "tokio",
+ "windows 0.62.2",
  "x11rb 0.14.0",
  "xcap",
 ]
@@ -3525,6 +3527,7 @@ dependencies = [
  "crossbeam-channel",
  "log",
  "parking_lot",
+ "recorder-capture",
  "recorder-core",
  "tempfile",
 ]

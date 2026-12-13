@@ -15,7 +15,12 @@ All crates depend only on `recorder-core` (plus external crates), never on each
 other, except `app` which depends on everything. **Do not change
 `recorder-core` signatures**; if you need something, add it inside your own crate.
 
-Platform: Linux first (Wayland + X11, PipeWire/PulseAudio/ALSA). Build inside
+Platform: **Linux and Windows** are both first-class. Linux: Wayland + X11, PipeWire/PulseAudio/ALSA.
+Windows: Windows Graphics Capture / GDI, WASAPI (incl. loopback), SMTC for media sessions.
+Gate platform code with `#[cfg(target_os = ...)]` and platform deps with
+`[target.'cfg(...)'.dependencies]`. CI builds both (`.github/workflows/ci.yml`);
+locally `cargo check --target x86_64-pc-windows-gnu` cross-checks Windows.
+Linux dev on NixOS: build inside
 `nix-shell` (see `shell.nix`). `ffmpeg` is on PATH at runtime.
 
 ## Public API contracts

@@ -8,11 +8,12 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode as AutoRepeat;
 use windows::Storage::Streams::DataReader;
 
 use super::PlayerSnapshot;
 use crate::art::ArtCache;
-use crate::{PlaybackCommand, TrackInfo};
+use crate::{PlaybackCommand, Repeat, TrackInfo};
 
 pub struct Backend;
 
@@ -61,6 +62,25 @@ fn run_command(id: &str, cmd: PlaybackCommand) -> anyhow::Result<()> {
         PlaybackCommand::PlayPause => session.TryTogglePlayPauseAsync()?.get()?,
         PlaybackCommand::Next => session.TrySkipNextAsync()?.get()?,
         PlaybackCommand::Previous => session.TrySkipPreviousAsync()?.get()?,
+        PlaybackCommand::SetShuffle(on) => session.TryChangeShuffleActiveAsync(on)?.get()?,
+        PlaybackCommand::SetRepeat(r) => {
+            let mode = match r {
+                Repeat::Off => AutoRepeat::None,
+                Repeat::All => AutoRepeat::List,
+                Repeat::One => AutoRepeat::Track,
+            };
+            session.TryChangeAutoRepeatModeAsync(mode)?.get()?
+        }
+        PlaybackCommand::Seek(pos) => {
+            // Positions are relative to the timeline start, in 100 ns ticks.
+            let start = session.GetTimelineProperties().and_then(|t| t.StartTime()).map(ticks).unwrap_or_default();
+            let target = (start + pos).as_nanos() / 100;
+            session.TryChangePlaybackPositionAsync(target as i64)?.get()?
+        }
+        PlaybackCommand::SetVolume(pct) => {
+            super::app_volume::set(id, pct as f32 / 100.0)?;
+            true
+        }
     };
     if !ok {
         anyhow::bail!("{id} rejected the {cmd:?} command");
@@ -104,11 +124,23 @@ fn poll_sessions(art: &ArtCache) -> windows::core::Result<Vec<PlayerSnapshot>> {
         let title = props.Title().map(|h| h.to_string()).unwrap_or_default();
         let artist = props.Artist().map(|h| h.to_string()).unwrap_or_default();
         let album = props.AlbumTitle().map(|h| h.to_string()).unwrap_or_default();
-        let playing = s
-            .GetPlaybackInfo()
-            .and_then(|i| i.PlaybackStatus())
+        let info = s.GetPlaybackInfo().ok();
+        let playing = info
+            .as_ref()
+            .and_then(|i| i.PlaybackStatus().ok())
             .map(|st| st == Status::Playing)
             .unwrap_or(false);
+        let shuffle = info.as_ref().and_then(|i| i.IsShuffleActive().ok()).and_then(|v| v.Value().ok());
+        let repeat = info
+            .as_ref()
+            .and_then(|i| i.AutoRepeatMode().ok())
+            .and_then(|v| v.Value().ok())
+            .map(|m| match m {
+                AutoRepeat::Track => Repeat::One,
+                AutoRepeat::List => Repeat::All,
+                _ => Repeat::Off,
+            });
+        let volume = super::app_volume::get(&id);
         let (position, length) = match s.GetTimelineProperties() {
             Ok(tl) => {
                 let pos = tl.Position().map(ticks).unwrap_or_default();
@@ -139,6 +171,9 @@ fn poll_sessions(art: &ArtCache) -> windows::core::Result<Vec<PlayerSnapshot>> {
                 playing,
                 position,
                 length,
+                shuffle,
+                repeat,
+                volume,
             },
         });
     }
@@ -154,5 +189,23 @@ mod tests {
         assert_eq!(pretty_app_name("Spotify.exe"), "Spotify");
         assert_eq!(pretty_app_name("Chrome"), "Google Chrome");
         assert_eq!(pretty_app_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Microsoft.ZuneMusic");
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Prints the media sessions Windows reports right now. Run by hand:
+    /// `cargo test -p recorder-music live_sessions -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_sessions() {
+        let art = crate::art::ArtCache::new();
+        for s in super::poll_sessions(&art).unwrap() {
+            let t = &s.track;
+            println!(
+                "{} | {:?} by {:?} | playing {} | {:?}/{:?} | shuffle {:?} repeat {:?} volume {:?} | art {}",
+                s.id, t.title, t.artist, t.playing, t.position, t.length, t.shuffle, t.repeat, t.volume, t.art.is_some()
+            );
+        }
     }
 }

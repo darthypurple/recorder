@@ -18,6 +18,11 @@ fn main() -> eframe::Result {
         env!("CARGO_PKG_VERSION"),
         persistence::config_dir().display()
     );
+    let workers = recorder_compositor::limit_worker_threads();
+    log::info!("compositor uses {workers} worker threads");
+    // Find out now (it takes a moment) whether recordings can convert colours
+    // on the graphics card, so the first recording starts without waiting.
+    std::thread::spawn(recorder_output::gpu_colour_conversion);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

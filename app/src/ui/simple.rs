@@ -648,6 +648,8 @@ impl RecorderApp {
                         .show(ui, |ui| {
                             ui.set_width(width.min(420.0) - 32.0);
                             ui.vertical_centered(|ui| {
+                                self.simple_color_row(ui);
+                                ui.add_space(6.0);
                                 self.simple_device(ui, "Microphone", mic);
                                 ui.add_space(4.0);
                                 self.simple_device(ui, "Game audio", game);
@@ -815,5 +817,44 @@ fn audio_kind_label(kind: &SourceKind) -> &'static str {
         SourceKind::ApplicationAudio { .. } => "App audio",
         SourceKind::MediaFile { .. } => "Media file",
         _ => "Audio",
+    }
+}
+
+impl RecorderApp {
+    /// App colour swatches (same choices as Settings → General); a click
+    /// applies and saves the colour straight away.
+    fn simple_color_row(&mut self, ui: &mut egui::Ui) {
+        use super::settings::{color_swatch, COLOR_PRESETS};
+        ui.label("Colour");
+        let current = self.settings.ui_hue;
+        let mut pick: Option<Option<f32>> = None;
+        // 10 swatches of 26 px plus item spacing.
+        let row_w = 10.0 * 26.0 + 9.0 * ui.spacing().item_spacing.x;
+        centered_row(ui, row_w, |ui| {
+            if color_swatch(
+                ui,
+                theme::Palette::NIGHT.accent,
+                current.is_none(),
+                "Automatic: colours follow the background",
+            )
+            .clicked()
+            {
+                pick = Some(None);
+            }
+            for (name, hue) in COLOR_PRESETS {
+                let selected = current.is_some_and(|h| (h - hue).abs() < 0.002);
+                let accent = theme::Palette::from_hue(hue).accent;
+                if color_swatch(ui, accent, selected, name).clicked() {
+                    pick = Some(Some(hue));
+                }
+            }
+        });
+        if let Some(hue) = pick {
+            if hue != current {
+                let mut s = self.settings.clone();
+                s.ui_hue = hue;
+                self.apply_settings(s);
+            }
+        }
     }
 }

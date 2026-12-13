@@ -732,10 +732,22 @@ impl RecorderApp {
         let channels = self.collection.mixer.clone();
         let tracks = self.audio_track_numbers();
         let mut toggle_mute: Option<SourceId> = None;
+        let mut remove: Option<SourceId> = None;
+        let mut add_app: Option<recorder_core::DeviceInfo> = None;
+        let mut refresh_apps = false;
+        let apps = self.devices.get().applications;
+        let added: Vec<String> = self
+            .collection
+            .sources
+            .iter()
+            .filter_map(|s| match &s.kind {
+                SourceKind::ApplicationAudio { app: Some(a) } => Some(a.clone()),
+                _ => None,
+            })
+            .collect();
         group(ui, width, "Audio Sources", |ui| {
             if channels.is_empty() {
                 ui.label(RichText::new("No audio sources yet").weak());
-                return;
             }
             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                 for ch in &channels {
@@ -766,6 +778,14 @@ impl RecorderApp {
                             {
                                 toggle_mute = Some(ch.source);
                             }
+                            if matches!(src.kind, SourceKind::ApplicationAudio { .. })
+                                && ui
+                                    .button("Remove")
+                                    .on_hover_text("Stop capturing this app")
+                                    .clicked()
+                            {
+                                remove = Some(ch.source);
+                            }
                         });
                     });
                     super::mixer::meter(ui, &levels, hold);
@@ -792,6 +812,33 @@ impl RecorderApp {
                     ui.add_space(6.0);
                 }
             });
+            ui.menu_button("Add app audio", |ui| {
+                ui.label(RichText::new("Apps playing audio right now").small().weak());
+                let mut any = false;
+                for app in &apps {
+                    if added.contains(&app.id) {
+                        continue;
+                    }
+                    any = true;
+                    if ui.button(&app.name).clicked() {
+                        add_app = Some(app.clone());
+                        ui.close();
+                    }
+                }
+                if !any {
+                    ui.label(
+                        RichText::new("None found: start playing audio in the app (e.g. join a Discord call), then refresh")
+                            .weak(),
+                    );
+                }
+                ui.separator();
+                if ui.button("Refresh list").clicked() {
+                    refresh_apps = true;
+                }
+            })
+            .response
+            .on_hover_text("Capture one app (Discord, Vesktop, a game, a browser…) on its own track");
+            ui.add_space(4.0);
             if tracks.is_some() {
                 ui.label(
                     RichText::new("Track 1 is the full mix; each source also gets its own track")
@@ -805,6 +852,21 @@ impl RecorderApp {
             if let Some(m) = self.collection.mixer.iter_mut().find(|m| m.source == id) {
                 m.muted = !m.muted;
             }
+        }
+        if let Some(id) = remove {
+            self.delete_source(id);
+        }
+        if refresh_apps {
+            self.devices.refresh(self.music.clone(), false);
+        }
+        if let Some(app) = add_app {
+            let cfg = recorder_core::SourceConfig {
+                id: SourceId::new(),
+                name: self.unique_source_name(&app.name),
+                kind: SourceKind::ApplicationAudio { app: Some(app.id.clone()) },
+            };
+            self.collection.sources.push(cfg);
+            crate::persistence::ensure_mixer_channels(&mut self.collection);
         }
     }
 }

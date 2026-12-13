@@ -213,7 +213,7 @@ fn main_hue(rgba: &[u8]) -> Option<f32> {
     let mut weight = [0f32; BINS];
     let mut sum_sin = [0f32; BINS];
     let mut sum_cos = [0f32; BINS];
-    for px in rgba.chunks_exact(4).step_by(13) {
+    for px in rgba.as_chunks::<4>().0.iter().step_by(13) {
         let c = Color32::from_rgb(px[0], px[1], px[2]);
         let hsva = egui::ecolor::HsvaGamma::from(c);
         let w = hsva.s * hsva.v;

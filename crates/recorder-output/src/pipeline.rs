@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
+use recorder_core::process::{join_bounded, ProcessTree};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use parking_lot::Mutex;
 use recorder_core::{AudioBuffer, AudioFormat, VideoFrame, VideoSettings};
@@ -115,6 +116,8 @@ impl Shared {
 pub(crate) struct Pipeline {
     shared: Arc<Shared>,
     child: Arc<Mutex<Child>>,
+    /// Kills ffmpeg together with anything it started (Windows launcher shims).
+    tree: Mutex<ProcessTree>,
     video_tx: Option<Sender<VideoMsg>>,
     audio_tx: Vec<Sender<Vec<f32>>>,
     out_of_range_logged: AtomicBool,
@@ -177,6 +180,7 @@ impl Pipeline {
             error: Mutex::new(None),
             exit: Mutex::new(None),
         });
+        let tree = Mutex::new(ProcessTree::track(&child));
         let child = Arc::new(Mutex::new(child));
         let (video_tx, video_rx) = bounded(VIDEO_QUEUE);
 
@@ -212,6 +216,7 @@ impl Pipeline {
         Ok(Self {
             shared,
             child,
+            tree,
             video_tx: Some(video_tx),
             audio_tx,
             out_of_range_logged: AtomicBool::new(false),
@@ -344,15 +349,14 @@ impl Pipeline {
         while self.shared.exit.lock().is_none() {
             if Instant::now() > deadline {
                 log::warn!("ffmpeg did not exit within {STOP_TIMEOUT:?}; killing it");
-                let _ = self.child.lock().kill();
+                self.tree.lock().kill(&mut self.child.lock());
                 killed = true;
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        // Bounded: a reader stuck on a pipe held by an orphaned process must not hang stop().
+        join_bounded(std::mem::take(&mut self.threads), Duration::from_secs(5));
         let status = *self.shared.exit.lock();
         let tail = self.shared.stderr_tail();
         if killed {

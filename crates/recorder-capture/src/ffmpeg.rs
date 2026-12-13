@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use parking_lot::Mutex;
+use recorder_core::process::ProcessTree;
 use recorder_core::DeviceInfo;
 
 use crate::{ThreadCtx, ThreadedSource};
@@ -71,15 +72,15 @@ fn spawn_ffmpeg(
     h: u32,
     restart: Restart,
 ) -> anyhow::Result<ThreadedSource> {
-    let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let child: Arc<Mutex<Option<(Child, ProcessTree)>>> = Arc::new(Mutex::new(None));
     let child_t = child.clone();
     let label = name.to_owned();
     let src = ThreadedSource::spawn(name, true, move |ctx| {
         run_ffmpeg(ctx, &label, variants, w, h, restart, child_t)
     })?;
     Ok(src.with_on_stop(move || {
-        if let Some(c) = child.lock().as_mut() {
-            let _ = c.kill();
+        if let Some((c, tree)) = child.lock().as_mut() {
+            tree.kill(c);
         }
     }))
 }
@@ -91,7 +92,7 @@ fn run_ffmpeg(
     w: u32,
     h: u32,
     restart: Restart,
-    child_slot: Arc<Mutex<Option<Child>>>,
+    child_slot: Arc<Mutex<Option<(Child, ProcessTree)>>>,
 ) {
     let frame_bytes = w as usize * h as usize * 4;
     let mut variant = 0usize;
@@ -132,7 +133,8 @@ fn run_ffmpeg(
                 }
             });
         }
-        *child_slot.lock() = Some(child);
+        let tree = ProcessTree::track(&child);
+        *child_slot.lock() = Some((child, tree));
         if ctx.stopped() {
             break;
         }
@@ -149,9 +151,8 @@ fn run_ffmpeg(
                 break;
             }
         }
-        if let Some(mut c) = child_slot.lock().take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        if let Some((mut c, mut tree)) = child_slot.lock().take() {
+            tree.kill(&mut c);
         }
         if ctx.stopped() {
             break;
@@ -185,9 +186,8 @@ fn run_ffmpeg(
             }
         }
     }
-    if let Some(mut c) = child_slot.lock().take() {
-        let _ = c.kill();
-        let _ = c.wait();
+    if let Some((mut c, mut tree)) = child_slot.lock().take() {
+        tree.kill(&mut c);
     }
 }
 

@@ -3,6 +3,7 @@
 //! Every other crate depends on this one. Keep it free of heavy dependencies.
 
 pub mod media;
+pub mod process;
 pub mod scene;
 pub mod settings;
 pub mod source;

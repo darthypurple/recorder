@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context};
 use recorder_core::{AudioFormat, AudioSource};
 
+use recorder_core::process::{join_bounded, ProcessTree};
 use crate::ring::{push_frames, sample_ring, RingSource, RING_SECONDS};
 
 /// Locate an executable on PATH.
@@ -44,21 +45,23 @@ pub fn configure_command(cmd: &mut Command) {
     let _ = cmd;
 }
 
-/// Owns the child process and its reader threads; kills the child on drop.
+/// Owns the child process and its reader threads; kills the child (and anything
+/// it started) on drop.
 pub struct ChildGuard {
     child: Child,
+    tree: ProcessTree,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        self.tree.kill(&mut self.child);
+        join_bounded(std::mem::take(&mut self.threads), THREAD_JOIN_TIMEOUT);
     }
 }
+
+/// How long to wait for reader threads after killing a helper process.
+const THREAD_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type ProcessSource = RingSource<ChildGuard>;
 
@@ -78,6 +81,7 @@ pub fn spawn_pcm_source(
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     configure_command(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("spawning {}", program.display()))?;
+    let tree = ProcessTree::track(&child);
     log::info!("{label}: started {} {}", program.display(), args.join(" "));
 
     let mut stdout = child.stdout.take().context("no stdout")?;
@@ -134,15 +138,13 @@ pub fn spawn_pcm_source(
             log::info!("{label_out}: stream ended");
         })?;
 
-    let mut guard = ChildGuard { child, threads: vec![out_thread, err_thread] };
+    let mut guard = ChildGuard { child, tree, threads: vec![out_thread, err_thread] };
 
     let deadline = Instant::now() + startup_check;
     while Instant::now() < deadline {
         if let Some(status) = guard.child.try_wait()? {
             // Give the stderr thread a moment to capture the message.
-            for t in guard.threads.drain(..) {
-                let _ = t.join();
-            }
+            join_bounded(std::mem::take(&mut guard.threads), THREAD_JOIN_TIMEOUT);
             let msg = err_text.lock().map(|e| e.clone()).unwrap_or_default();
             bail!("{label}: {} exited early ({status}): {msg}", program.display());
         }

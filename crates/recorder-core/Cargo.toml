@@ -9,3 +9,7 @@ license.workspace = true
 serde.workspace = true
 anyhow.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
+log.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

@@ -3465,8 +3465,10 @@ name = "recorder-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "log",
  "serde",
  "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]

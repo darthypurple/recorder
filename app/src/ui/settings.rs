@@ -6,6 +6,7 @@ use recorder_core::{Container, EncoderSettings, RateControl, Settings, Theme, Vi
 use super::hotkeys::{pressed_combos, HotkeyAction};
 use super::widgets::device_combo;
 use super::{theme, RecorderApp};
+use crate::engine::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -190,20 +191,27 @@ impl RecorderApp {
         // Music settings are owned by the MusicService.
         draft.music = self.music.settings();
         draft.last_collection = self.settings.last_collection.clone();
-        let active = self.status.any_output_active();
+        // A file or stream in progress can't switch format; the replay buffer
+        // can, by restarting it (its buffered footage is in the old format).
+        let format_changed = draft.video != self.settings.video || draft.audio != self.settings.audio;
+        let busy = self.status.recording.is_some() || self.status.streaming.is_some();
+        let restart_replay = format_changed && !busy && self.status.replay_active;
         let mut ok = true;
-        if active && (draft.video != self.settings.video || draft.audio != self.settings.audio) {
+        if format_changed && busy {
             draft.video = self.settings.video.clone();
             draft.audio = self.settings.audio;
             dlg.draft.video = draft.video.clone();
             dlg.draft.audio = draft.audio;
             dlg.message = Some(
-                "Video/audio format can't change while recording, streaming or the replay buffer is active."
+                "Video/audio format can't change while recording or streaming. Stop first, then apply."
                     .into(),
             );
             ok = false;
         } else {
             dlg.message = None;
+        }
+        if restart_replay {
+            self.engine.send(Command::StopReplayBuffer);
         }
         if draft.video.output_width % 2 == 1 {
             draft.video.output_width += 1;
@@ -212,6 +220,14 @@ impl RecorderApp {
             draft.video.output_height += 1;
         }
         self.apply_settings(draft);
+        if restart_replay {
+            // Commands run in order, so this starts with the new settings.
+            self.engine.send(Command::StartReplayBuffer);
+            self.toast(
+                crate::engine::EventLevel::Info,
+                "Instant Replay restarted for the new video/audio format",
+            );
+        }
         ok
     }
 

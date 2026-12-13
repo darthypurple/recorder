@@ -131,6 +131,8 @@ fn bad_destination_reports_error() {
     let mut i = 0;
     while out.stats().error.is_none() && Instant::now() < deadline {
         out.push_video(&frame(i));
+        // ffmpeg 6/7 only open the output once every input has data, so feed audio too.
+        out.push_audio(&sine(i as usize * 480));
         i += 1;
         std::thread::sleep(Duration::from_millis(30));
     }

@@ -204,10 +204,15 @@ pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str,
     .map(|s| s.to_string())
     .collect();
     a.extend(pre_input_args(codec));
+    // Both inputs are raw with their format given explicitly, so skip stream analysis.
+    // Older ffmpeg (6/7) otherwise spends seconds probing the real-time audio socket
+    // without reading stdin, which stalls the video writer and drops frames.
     a.extend(
         [
-            "-thread_queue_size".to_string(),
-            "64".into(),
+            "-probesize".to_string(),
+            "32".into(),
+            "-analyzeduration".into(),
+            "0".into(),
             "-f".into(),
             "rawvideo".into(),
             "-pix_fmt".into(),
@@ -218,8 +223,10 @@ pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str,
             video.fps.max(1).to_string(),
             "-i".into(),
             "pipe:0".into(),
-            "-thread_queue_size".into(),
-            "1024".into(),
+            "-probesize".into(),
+            "32".into(),
+            "-analyzeduration".into(),
+            "0".into(),
             "-f".into(),
             "f32le".into(),
             "-ar".into(),

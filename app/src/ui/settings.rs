@@ -532,12 +532,49 @@ fn general_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
         .num_columns(2)
         .spacing([12.0, 8.0])
         .show(ui, |ui| {
-            ui.label("Theme");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut dlg.draft.theme, Theme::Dark, "Dark");
-                ui.selectable_value(&mut dlg.draft.theme, Theme::Light, "Light");
-                ui.selectable_value(&mut dlg.draft.theme, Theme::System, "System");
+            ui.label("Colour");
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let auto = color_swatch(
+                        ui,
+                        super::theme::Palette::NIGHT.accent,
+                        dlg.draft.ui_hue.is_none(),
+                        "Automatic: colours follow the background",
+                    );
+                    if auto.clicked() {
+                        dlg.draft.ui_hue = None;
+                    }
+                    for (name, hue) in COLOR_PRESETS {
+                        let selected = dlg.draft.ui_hue.is_some_and(|h| (h - hue).abs() < 0.002);
+                        let accent = super::theme::Palette::from_hue(hue).accent;
+                        if color_swatch(ui, accent, selected, name).clicked() {
+                            dlg.draft.ui_hue = Some(hue);
+                        }
+                    }
+                });
+                let label = match dlg.draft.ui_hue {
+                    None => "Automatic (follows the background)".to_owned(),
+                    Some(h) => COLOR_PRESETS
+                        .iter()
+                        .find(|(_, p)| (h - p).abs() < 0.002)
+                        .map(|(n, _)| (*n).to_owned())
+                        .unwrap_or_else(|| "Custom".to_owned()),
+                };
+                ui.label(RichText::new(label).weak());
+                ui.horizontal(|ui| {
+                    ui.label("Custom");
+                    let mut h = dlg.draft.ui_hue.unwrap_or(0.80);
+                    if ui
+                        .add(egui::Slider::new(&mut h, 0.0..=1.0).show_value(false))
+                        .on_hover_text("Pick any colour")
+                        .changed()
+                    {
+                        dlg.draft.ui_hue = Some(h);
+                    }
+                });
             });
+            // The colours are built for the dark look; keep it.
+            dlg.draft.theme = Theme::Dark;
             ui.end_row();
             ui.label("Studio mode");
             ui.checkbox(
@@ -666,4 +703,32 @@ fn hotkeys_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
                 ui.end_row();
             }
         });
+}
+
+/// Named app colours for Settings → General, as hues (0..1).
+const COLOR_PRESETS: [(&str, f32); 9] = [
+    ("Purple", 0.80),
+    ("Pink", 0.90),
+    ("Red", 0.995),
+    ("Orange", 0.07),
+    ("Gold", 0.13),
+    ("Green", 0.36),
+    ("Teal", 0.47),
+    ("Blue", 0.60),
+    ("Indigo", 0.69),
+];
+
+/// A round colour swatch button; `selected` draws a white ring around it.
+fn color_swatch(ui: &mut egui::Ui, color: egui::Color32, selected: bool, tip: &str) -> egui::Response {
+    let size = egui::vec2(26.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let c = rect.center();
+    let painter = ui.painter();
+    if selected {
+        painter.circle_stroke(c, 12.5, egui::Stroke::new(2.0, egui::Color32::WHITE));
+    } else if resp.hovered() {
+        painter.circle_stroke(c, 12.5, egui::Stroke::new(1.0, egui::Color32::from_gray(180)));
+    }
+    painter.circle_filled(c, 9.5, color);
+    resp.on_hover_text(tip)
 }

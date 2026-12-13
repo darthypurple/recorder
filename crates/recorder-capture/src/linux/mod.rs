@@ -1,6 +1,6 @@
 //! Linux screen capture: xdg-desktop-portal + PipeWire on Wayland, X11 otherwise.
 
-mod portal;
+pub(crate) mod portal;
 mod x11;
 
 use recorder_core::{DeviceInfo, SourceConfig, VideoSource};

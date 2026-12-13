@@ -157,6 +157,12 @@ async fn open_portal(
     let fd = proxy
         .open_pipe_wire_remote(&session, Default::default())
         .await?;
+    let desc = describe(&stream);
+    log::info!("portal capture: {desc}");
+    choices()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, desc);
     log::info!(
         "portal capture started: node {} size {:?}",
         stream.pipe_wire_node_id(),
@@ -416,4 +422,36 @@ mod live_tests {
             assert!(types.contains(SourceType::MONITOR));
         });
     }
+}
+
+/// Forget the remembered screen-share choice for `id`, so the next capture
+/// start shows the desktop's share prompt again.
+pub fn forget_selection(id: SourceId) {
+    tokens().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    choices().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+}
+
+/// What the user picked in the share prompt, per source, for display.
+fn choices() -> &'static Mutex<HashMap<SourceId, String>> {
+    static CHOICES: OnceLock<Mutex<HashMap<SourceId, String>>> = OnceLock::new();
+    CHOICES.get_or_init(Default::default)
+}
+
+/// Human-readable description of the shared stream, e.g.
+/// "Screen: DP-1 (2560×1440)" or "Window (1280×720)".
+fn describe(stream: &ashpd::desktop::screencast::Stream) -> String {
+    let size = stream.size().map(|(w, h)| format!(" ({w}×{h})")).unwrap_or_default();
+    match stream.source_type() {
+        Some(t) if t.contains(SourceType::WINDOW) => format!("Window{size}"),
+        Some(t) if t.contains(SourceType::VIRTUAL) => format!("Virtual screen{size}"),
+        _ => match stream.position().and_then(|(x, y)| super::x11::monitor_at(x, y)) {
+            Some(name) => format!("Screen: {name}{size}"),
+            None => format!("Screen{size}"),
+        },
+    }
+}
+
+/// What is being shared for source `id`, once the share prompt was answered.
+pub fn current_selection(id: SourceId) -> Option<String> {
+    choices().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()
 }

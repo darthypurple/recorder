@@ -851,9 +851,6 @@ impl RecorderApp {
         };
         let portal_only = devices.displays.iter().all(|d| d.id == "portal");
         let selected = match &src.kind {
-            SourceKind::Display { .. } if portal_only => {
-                "Screen or window (chosen in the share prompt)".to_owned()
-            }
             SourceKind::Display { monitor, .. } => match monitor.as_deref() {
                 None => "Main screen".to_owned(),
                 Some(m) => devices
@@ -878,6 +875,21 @@ impl RecorderApp {
             SourceKind::Display { show_cursor, .. } | SourceKind::Window { show_cursor, .. } => *show_cursor,
             _ => true,
         };
+        if portal_only {
+            // Wayland: the share prompt picks; just show what is being shared.
+            let shared = recorder_capture::screen_choice(id)
+                .unwrap_or_else(|| "Waiting for the share prompt…".to_owned());
+            ui.label(RichText::new(shared).strong());
+            if ui
+                .button("Pick screen…")
+                .on_hover_text("Opens the screen-share prompt again so you can choose another screen or window")
+                .clicked()
+            {
+                recorder_capture::forget_screen_choice(id);
+                self.engine.send(Command::RecreateSource(id));
+            }
+            return;
+        }
         let mut choice: Option<SourceKind> = None;
         egui::ComboBox::from_id_salt("simple_video")
             .selected_text(selected)
@@ -892,18 +904,13 @@ impl RecorderApp {
                     SourceKind::Window { window, .. } => window.clone(),
                     _ => None,
                 };
-                if !portal_only
-                    && ui.selectable_label(is_display && current_monitor.is_none(), "Main screen").clicked()
+                if ui.selectable_label(is_display && current_monitor.is_none(), "Main screen").clicked()
                 {
                     choice = Some(SourceKind::Display { monitor: None, show_cursor });
                 }
                 for d in &devices.displays {
                     let sel = is_display && current_monitor.as_deref() == Some(d.id.as_str());
-                    let label = if d.id == "portal" {
-                        "Screen or window (choose in the share prompt)".to_owned()
-                    } else {
-                        format!("Screen: {}", d.name)
-                    };
+                    let label = format!("Screen: {}", d.name);
                     if ui.selectable_label(sel, label).clicked() {
                         choice = Some(SourceKind::Display { monitor: Some(d.id.clone()), show_cursor });
                     }
@@ -923,14 +930,6 @@ impl RecorderApp {
             if kind != src.kind {
                 src.kind = kind;
             }
-        }
-        if portal_only
-            && ui
-                .button("Pick screen…")
-                .on_hover_text("Opens the screen-share prompt again so you can choose another screen or window")
-                .clicked()
-        {
-            self.engine.send(Command::RecreateSource(id));
         }
     }
 }

@@ -352,3 +352,14 @@ mod live_window_tests {
         assert!(f.data.iter().any(|&b| b != 0));
     }
 }
+
+/// Name of the monitor whose top-left corner is at `(x, y)` (e.g. "DP-1"), if
+/// the X server (XWayland on Wayland) reports one there.
+pub(crate) fn monitor_at(x: i32, y: i32) -> Option<String> {
+    let (conn, root) = connect().ok()?;
+    monitors(&conn, root)
+        .ok()?
+        .into_iter()
+        .find(|m| i32::from(m.x) == x && i32::from(m.y) == y)
+        .map(|m| m.name)
+}

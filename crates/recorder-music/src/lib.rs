@@ -44,6 +44,45 @@ pub struct TrackInfo {
     pub playing: bool,
     pub position: Duration,
     pub length: Option<Duration>,
+    /// Shuffle on/off, if the player reports it.
+    pub shuffle: Option<bool>,
+    /// Repeat mode, if the player reports it.
+    pub repeat: Option<Repeat>,
+    /// Player volume 0..=1, if it can be read (and so set).
+    pub volume: Option<f32>,
+}
+
+/// One upcoming track in the Spotify queue.
+#[derive(Clone, Debug, Default)]
+pub struct QueueItem {
+    pub title: String,
+    pub artist: String,
+    pub art_url: Option<String>,
+    /// Decoded cover, once fetched.
+    pub art: Option<VideoFrame>,
+    pub length: Option<Duration>,
+}
+
+/// Repeat modes, as offered by Spotify and Windows media sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    /// Repeat the playlist / album.
+    All,
+    /// Repeat the current track.
+    One,
+}
+
+impl Repeat {
+    /// Off -> All -> One -> Off, like most players' repeat button.
+    pub fn next(self) -> Repeat {
+        match self {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        }
+    }
 }
 
 impl TrackInfo {
@@ -65,6 +104,12 @@ pub enum PlaybackCommand {
     PlayPause,
     Next,
     Previous,
+    SetShuffle(bool),
+    SetRepeat(Repeat),
+    /// Jump to this position in the current track.
+    Seek(Duration),
+    /// Volume in percent, 0..=100.
+    SetVolume(u8),
 }
 
 /// State of the Spotify account link.
@@ -149,6 +194,12 @@ impl MusicService {
 
     pub fn spotify_status(&self) -> SpotifyStatus {
         self.spotify.status()
+    }
+
+    /// Upcoming tracks in the linked Spotify account's queue (empty if not
+    /// linked or nothing is queued). Refreshed in the background.
+    pub fn spotify_queue(&self) -> Vec<QueueItem> {
+        self.spotify.queue()
     }
 
     pub fn spotify_unlink(&self) {

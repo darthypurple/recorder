@@ -21,6 +21,9 @@ mod backend;
 #[path = "windows.rs"]
 mod backend;
 
+#[cfg(windows)]
+mod app_volume;
+
 #[cfg(not(any(target_os = "linux", windows)))]
 mod backend {
     use super::*;

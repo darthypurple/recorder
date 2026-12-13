@@ -18,7 +18,7 @@ pub struct VideoSettings {
 
 impl Default for VideoSettings {
     fn default() -> Self {
-        Self { base_width: 1920, base_height: 1080, output_width: 1920, output_height: 1080, fps: 30 }
+        Self { base_width: 1920, base_height: 1080, output_width: 1920, output_height: 1080, fps: 60 }
     }
 }
 

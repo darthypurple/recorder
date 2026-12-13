@@ -30,6 +30,8 @@ pub enum Page {
 #[derive(Default)]
 pub struct SimpleState {
     pub page: Page,
+    /// Record page boxes can be moved and resized.
+    pub edit_layout: bool,
     pub clips: clips::ClipsLib,
     pub backdrop: super::backdrop::Backdrop,
     pub player: super::player::PlayerState,
@@ -608,6 +610,7 @@ impl RecorderApp {
         let game = self.simple_audio_source(false);
         let ctx = ui.ctx().clone();
         let mut layout = bubbles::load(&ctx);
+        let edit = self.simple.edit_layout;
         let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
 
         for b in Bubble::ALL {
@@ -621,11 +624,7 @@ impl RecorderApp {
                 Bubble::Record => vec2(0.0, 0.0),
                 _ => vec2(12.0, 10.0),
             };
-            let mut inner = rect.shrink2(pad);
-            if b == Bubble::Record {
-                // Room for the grab bar; the other boxes have it over their title.
-                inner.min.y = rect.top() + bubbles::GRAB_BAR + 4.0;
-            }
+            let inner = rect.shrink2(pad);
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("bubble", b))
@@ -633,6 +632,10 @@ impl RecorderApp {
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
             child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            if edit {
+                // Controls rest while the boxes are being arranged.
+                child.disable();
+            }
             let w = inner.width();
             BARE_GROUPS.set(true);
             match b {
@@ -699,30 +702,66 @@ impl RecorderApp {
                 }
             }
             BARE_GROUPS.set(false);
-            if bubbles::finish(ui, page, &mut layout, b) {
+        }
+        if edit {
+            let mut changed = false;
+            for b in Bubble::ALL {
+                changed |= bubbles::edit_handles(ui, page, &mut layout, b);
+            }
+            if changed {
                 bubbles::save(&ctx, &layout);
             }
         }
-        self.reset_layout_button(ui, page, layout.is_default());
+        self.layout_toolbar(ui, page, layout.is_default());
     }
 
-    /// Once a box has been moved or resized, a small "Reset layout" button
-    /// in the page corner puts everything back.
-    fn reset_layout_button(&mut self, ui: &mut egui::Ui, page: Rect, is_default: bool) {
-        if is_default {
+    /// "Edit layout" in the page corner; while editing, a bar with Reset and Done.
+    fn layout_toolbar(&mut self, ui: &mut egui::Ui, page: Rect, is_default: bool) {
+        let ctx = ui.ctx().clone();
+        if !self.simple.edit_layout {
+            egui::Area::new(egui::Id::unique("edit_layout_button"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(page.left_top() + vec2(10.0, 10.0))
+                .show(&ctx, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    let b = egui::Button::new(RichText::new("Edit layout").size(12.5)).fill(theme::glass());
+                    if ui.add(b).on_hover_text("Move and resize the boxes on this page").clicked() {
+                        self.simple.edit_layout = true;
+                    }
+                });
             return;
         }
-        let ctx = ui.ctx().clone();
-        egui::Area::new(egui::Id::unique("reset_layout_button"))
+        egui::Area::new(egui::Id::unique("edit_layout_bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(page.left_top() + vec2(10.0, 10.0))
             .show(&ctx, |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                let b = egui::Button::new(RichText::new("Reset layout").size(12.5)).fill(theme::glass());
-                if ui.add(b).on_hover_text("Put every box back where it started").clicked() {
-                    super::bubbles::save(&ctx, &Default::default());
-                }
+                egui::Frame::new()
+                    .fill(theme::deep_alpha(240))
+                    .stroke(Stroke::new(1.5, theme::accent()))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Drag a box to move it, drag a corner or edge to resize")
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(10.0);
+                            if ui.add_enabled(!is_default, egui::Button::new("Reset")).clicked() {
+                                super::bubbles::save(&ctx, &Default::default());
+                            }
+                            let done = egui::Button::new(RichText::new("Done").strong().color(Color32::WHITE))
+                                .fill(theme::accent());
+                            if ui.add(done).clicked() {
+                                self.simple.edit_layout = false;
+                            }
+                        });
+                    });
             });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.simple.edit_layout = false;
+        }
     }
 
     fn simple_record_button(&mut self, ui: &mut egui::Ui) {

@@ -382,8 +382,12 @@ impl RecorderApp {
         match self.simple.page {
             Page::Record => self.record_page(&mut b),
             Page::Clips => {
-                let dir = self.settings.recording.directory.clone();
-                if let clips::PageAction::OpenFolder = clips::page(&mut b, &mut self.simple.clips, &dir) {
+                let mut dirs = vec![self.settings.recording.directory.clone()];
+                let replays = self.settings.replay_buffer.save_dir(&self.settings.recording);
+                if !dirs.contains(&replays) {
+                    dirs.push(replays);
+                }
+                if let clips::PageAction::OpenFolder = clips::page(&mut b, &mut self.simple.clips, &dirs) {
                     self.open_recordings_folder();
                 }
             }
@@ -529,6 +533,8 @@ impl RecorderApp {
         let secs = self.settings.replay_buffer.max_seconds;
         let hotkey = self.settings.hotkeys.save_replay.clone();
         let (mut toggle, mut new_len, mut save) = (false, None, false);
+        let replay_dir = self.settings.replay_buffer.save_dir(&self.settings.recording);
+        let mut change_dir = false;
         group(ui, width, "Instant Replay", |ui| {
             centered_row(ui, 200.0, |ui| {
                 toggle = toggle_switch(ui, on).clicked();
@@ -566,6 +572,18 @@ impl RecorderApp {
                 format!("Hotkey: {hotkey}")
             };
             ui.label(RichText::new(tip).small().weak());
+            ui.add_space(4.0);
+            let folder = replay_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| replay_dir.display().to_string());
+            centered_row(ui, 230.0, |ui| {
+                ui.label(RichText::new(format!("Saves to: {folder}")).small())
+                    .on_hover_text(replay_dir.display().to_string());
+                if ui.small_button("Change…").on_hover_text("Choose where instant replays are saved").clicked() {
+                    change_dir = true;
+                }
+            });
         });
 
         if toggle {
@@ -586,6 +604,13 @@ impl RecorderApp {
         }
         if save {
             self.save_replay();
+        }
+        if change_dir {
+            if let Some(dir) = super::settings::pick_replay_folder(&replay_dir) {
+                let mut s = self.settings.clone();
+                s.replay_buffer.directory = Some(dir);
+                self.apply_settings(s);
+            }
         }
     }
 

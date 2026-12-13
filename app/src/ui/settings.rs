@@ -608,10 +608,43 @@ fn replay_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {
                 .suffix(" s"),
         );
     });
+    ui.add_space(6.0);
+    let recording_dir = dlg.draft.recording.directory.clone();
+    let r = &mut dlg.draft.replay_buffer;
+    ui.horizontal(|ui| {
+        ui.label("Save replays to");
+        let shown = match &r.directory {
+            Some(d) => d.display().to_string(),
+            None => format!("{} (recording folder)", recording_dir.display()),
+        };
+        ui.label(RichText::new(shown).monospace());
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Browse…").clicked() {
+            if let Some(p) = pick_replay_folder(r.directory.as_ref().unwrap_or(&recording_dir)) {
+                r.directory = Some(p);
+            }
+        }
+        if ui
+            .add_enabled(r.directory.is_some(), egui::Button::new("Use recording folder"))
+            .clicked()
+        {
+            r.directory = None;
+        }
+    });
     ui.label(
-        RichText::new("The replay buffer keeps the last N seconds in memory; \"Save Replay\" writes them to the recording folder using the recording encoder settings.")
+        RichText::new("The replay buffer keeps the last N seconds in memory; \"Save Replay\" writes them to this folder using the recording encoder settings. Saved replays show up under Clips.")
             .weak(),
     );
+}
+
+/// Folder picker for saved replays, starting in `start` when it exists.
+pub(super) fn pick_replay_folder(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut d = rfd::FileDialog::new().set_title("Save instant replays to");
+    if start.is_dir() {
+        d = d.set_directory(start);
+    }
+    d.pick_folder()
 }
 
 fn video_tab(ui: &mut egui::Ui, dlg: &mut SettingsDialog) {

@@ -12,7 +12,7 @@ const MIN_DB: f32 = -60.0;
 const MAX_DB: f32 = 26.0;
 const PEAK_HOLD: Duration = Duration::from_millis(1500);
 
-fn lin_to_db(v: f32) -> f32 {
+pub(super) fn lin_to_db(v: f32) -> f32 {
     if v <= 1e-6 {
         f32::NEG_INFINITY
     } else {
@@ -26,7 +26,7 @@ fn meter_frac(db: f32) -> f32 {
 }
 
 impl RecorderApp {
-    fn update_peak_hold(&mut self, key: Option<SourceId>, levels: &AudioLevels) -> [f32; 2] {
+    pub(super) fn update_peak_hold(&mut self, key: Option<SourceId>, levels: &AudioLevels) -> [f32; 2] {
         let now = Instant::now();
         let entry = self
             .peak_hold
@@ -276,7 +276,7 @@ pub fn fmt_db(db: f32) -> String {
 }
 
 /// Two stacked horizontal bars (L/R) with green/yellow/red zones and peak hold.
-fn meter(ui: &mut egui::Ui, levels: &AudioLevels, hold_db: [f32; 2]) {
+pub(super) fn meter(ui: &mut egui::Ui, levels: &AudioLevels, hold_db: [f32; 2]) {
     let width = ui.available_width();
     let bar_h = 5.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, bar_h * 2.0 + 2.0), Sense::hover());

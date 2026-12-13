@@ -2,7 +2,8 @@
 //! `<config>/background.gif`; its frames are decoded with ffmpeg on a
 //! background thread and played behind the UI at full brightness, scaled to
 //! cover the window (View → Background → Dim the GIF adds a dark wash).
-//! Without one, the painted night sky is used.
+//! Out of the box the bundled beach GIF is used; choosing "Night sky"
+//! leaves a `background.night` marker so the painted sky is kept instead.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,6 +31,42 @@ pub fn set_dimmed(ctx: &egui::Context, on: bool) {
 
 pub fn gif_path() -> PathBuf {
     persistence::config_dir().join("background.gif")
+}
+
+/// The default background, shipped inside the app.
+const BUNDLED: &[u8] = include_bytes!("../../assets/backgrounds/beach.gif");
+
+/// Present when the user picked the painted night sky over any GIF.
+fn night_marker() -> PathBuf {
+    persistence::config_dir().join("background.night")
+}
+
+/// Whether the current background GIF is the bundled beach one.
+pub fn is_default() -> bool {
+    std::fs::metadata(gif_path()).is_ok_and(|m| m.len() == BUNDLED.len() as u64)
+}
+
+/// Switch to the painted night sky and remember that choice.
+pub fn use_night_sky() -> std::io::Result<()> {
+    let _ = std::fs::remove_file(gif_path());
+    if let Some(dir) = night_marker().parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(night_marker(), b"")
+}
+
+/// Go back to the bundled beach GIF.
+pub fn use_default() -> std::io::Result<()> {
+    write_gif(BUNDLED)
+}
+
+fn write_gif(bytes: &[u8]) -> std::io::Result<()> {
+    let dst = gif_path();
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let _ = std::fs::remove_file(night_marker());
+    std::fs::write(dst, bytes)
 }
 
 struct Decoded {
@@ -70,6 +107,12 @@ impl Backdrop {
         if !self.tried {
             self.tried = true;
             let path = gif_path();
+            // First run: start with the bundled beach background.
+            if !path.exists() && !night_marker().exists() {
+                if let Err(e) = write_gif(BUNDLED) {
+                    log::warn!("could not set up the default background: {e}");
+                }
+            }
             if path.exists() {
                 let (tx, rx) = crossbeam_channel::bounded(1);
                 let ctx2 = ctx.clone();
@@ -138,11 +181,7 @@ impl Backdrop {
 
 /// Copies `src` to the config folder as the background GIF.
 pub fn install(src: &Path) -> std::io::Result<()> {
-    let dst = gif_path();
-    if let Some(dir) = dst.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::copy(src, dst).map(|_| ())
+    write_gif(&std::fs::read(src)?)
 }
 
 fn ffmpeg() -> std::process::Command {

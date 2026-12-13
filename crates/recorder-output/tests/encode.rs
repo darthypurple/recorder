@@ -320,3 +320,75 @@ fn picks_a_working_default_encoder() {
     eprintln!("best encoder here: {best:?}");
     assert!(encoder_works(best));
 }
+
+/// A flat picture of one colour.
+fn flat(i: u32, rgb: [u8; 3]) -> VideoFrame {
+    let mut data = vec![0u8; (W * H * 4) as usize];
+    for px in data.as_chunks_mut::<4>().0 {
+        px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    VideoFrame::new(W, H, data, Duration::from_secs_f64(i as f64 / FPS as f64))
+}
+
+/// The middle pixel of the first frame, decoded as a player would.
+fn centre_rgb(path: &Path) -> [u8; 3] {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "crop=2:2", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .expect("ffmpeg on PATH");
+    assert!(out.stdout.len() >= 3, "no frame decoded from {}", path.display());
+    [out.stdout[0], out.stdout[1], out.stdout[2]]
+}
+
+#[test]
+fn nvenc_records_with_correct_colours() {
+    if !encoder_works(VideoEncoder::NvencH264) {
+        eprintln!("skipped: NVENC does not work on this machine");
+        return;
+    }
+    let colour = [200, 60, 30];
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(OutputTarget::File(dir.path().join("x")), Container::Mkv);
+    cfg.encoder = EncoderSettings { encoder: VideoEncoder::NvencH264, ..Default::default() };
+
+    // A recording and an Instant Replay save, both through the real pipeline.
+    let path = dir.path().join("nvenc.mkv");
+    cfg.target = OutputTarget::File(path.clone());
+    let out = Output::start(cfg.clone()).unwrap();
+    let rb = ReplayBuffer::start(cfg, 4).unwrap();
+    let mut i = 0;
+    feed(
+        2.5,
+        |_| {
+            let f = flat(i, colour);
+            out.push_video(&f);
+            rb.push_video(&f);
+            i += 1;
+        },
+        |a| {
+            out.push_audio(a);
+            rb.push_audio(a);
+        },
+    );
+    assert!(out.stats().error.is_none(), "{:?}", out.stats().error);
+    out.stop().unwrap();
+    let replay = dir.path().join("replay.mkv");
+    rb.save(&replay).unwrap();
+    rb.stop().unwrap();
+
+    for p in [&path, &replay] {
+        let codec = ffprobe(p, &["-select_streams", "v", "-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0"]);
+        assert_eq!(codec, "h264,yuv420p", "{}", p.display());
+        let tags = ffprobe(p, &["-select_streams", "v", "-show_entries", "stream=color_range,color_space", "-of", "csv=p=0"]);
+        eprintln!("{}: colours labelled {tags}", p.display());
+        // Never the bogus RGB label NVENC gives raw RGBA input.
+        assert!(!tags.contains("gbr") && !tags.contains("pc"), "{}: {tags}", p.display());
+        let got = centre_rgb(p);
+        for c in 0..3 {
+            assert!(got[c].abs_diff(colour[c]) <= 4, "{}: colour {got:?}, expected {colour:?}", p.display());
+        }
+    }
+    check_media(&path, 2.5, 0.2);
+}

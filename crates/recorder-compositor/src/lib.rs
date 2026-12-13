@@ -22,6 +22,29 @@ use render::Prepared;
 
 pub use scale::scale_frame;
 
+/// Worker threads for compositing and scaling: a third of the CPU's threads,
+/// 2 to 4. Frames finish well within their time either way, but each extra
+/// thread mostly adds hand-off overhead, and the rest of the CPU stays free
+/// for the game being recorded.
+pub fn worker_threads(available: usize) -> usize {
+    (available / 3).clamp(2, 4)
+}
+
+/// Sizes the shared worker pool; call once at startup, before any frame is
+/// drawn. Returns the thread count in use.
+pub fn limit_worker_threads() -> usize {
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let n = worker_threads(available);
+    if let Err(e) = rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .thread_name(|i| format!("compositor-{i}"))
+        .build_global()
+    {
+        log::debug!("worker pool already set up: {e}");
+    }
+    rayon::current_num_threads()
+}
+
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 
 /// Renders scenes at a fixed canvas (base) resolution.

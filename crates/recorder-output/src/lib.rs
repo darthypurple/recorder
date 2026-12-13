@@ -263,6 +263,49 @@ pub fn encoder_works(enc: VideoEncoder) -> bool {
     }
 }
 
+/// Whether NVENC recordings can have their colours converted on the graphics
+/// card (CUDA upload + `scale_cuda`) instead of the CPU. Tested once with a
+/// short encode; call early from a background thread so the first recording
+/// does not wait for it. Off when there is no NVIDIA GPU, an older driver or
+/// an ffmpeg without CUDA filters, and then recordings convert on the CPU as
+/// before.
+pub fn gpu_colour_conversion() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        if !ffmpeg_has("h264_nvenc") {
+            return false;
+        }
+        let mut cmd = pipeline::ffmpeg_command();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "color=c=black:s=320x240:r=30,format=rgba", "-frames:v", "3"])
+            .args(args::nvenc_input_args(true))
+            .args(["-c:v", "h264_nvenc", "-f", "null", "-"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let works = run_with_timeout(cmd, Duration::from_secs(10));
+        log::info!("NVENC colour conversion on the {}", if works { "GPU (CUDA)" } else { "CPU" });
+        works
+    })
+}
+
+/// Runs `cmd` and reports success, killing it after `limit`.
+fn run_with_timeout(mut cmd: std::process::Command, limit: Duration) -> bool {
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// The encoder new installs default to: the first GPU encoder that works
 /// here (so recording barely affects games), else x264 on the CPU.
 pub fn best_encoder() -> VideoEncoder {

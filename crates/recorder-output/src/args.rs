@@ -59,6 +59,18 @@ pub(crate) fn pre_input_args(codec: &str) -> Vec<String> {
     }
 }
 
+/// How frames reach NVENC. With `gpu` the RGBA frames are uploaded and
+/// converted to video colours on the graphics card (CUDA), which frees most of
+/// the CPU time ffmpeg would spend converting; the result is labelled as the
+/// standard limited-range BT.601 it is. Without it ffmpeg converts on the CPU.
+pub(crate) fn nvenc_input_args(gpu: bool) -> &'static [&'static str] {
+    if gpu {
+        &["-vf", "hwupload_cuda,scale_cuda=format=nv12"]
+    } else {
+        &["-pix_fmt", "yuv420p"]
+    }
+}
+
 fn k(kbps: u32) -> String {
     format!("{kbps}k")
 }
@@ -107,7 +119,7 @@ pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: 
                     push(&["-rc", "vbr", "-b:v", &k(br), "-maxrate", &k(br * 3 / 2), "-bufsize", &k(br * 2)])
                 }
             }
-            push(&["-pix_fmt", "yuv420p"]);
+            push(nvenc_input_args(crate::gpu_colour_conversion()));
         }
         c if c.ends_with("_qsv") => {
             push(&["-c:v", codec, "-preset", "veryfast"]);
@@ -314,6 +326,8 @@ mod tests {
         assert!(has_pair(&v, "-qp", "20"));
         assert_eq!(pre_input_args("h264_vaapi")[0], "-vaapi_device");
         assert!(pre_input_args("libx264").is_empty());
+        assert!(has_pair(&nvenc_input_args(true).iter().map(|s| s.to_string()).collect::<Vec<_>>(), "-vf", "hwupload_cuda,scale_cuda=format=nv12"));
+        assert!(has_pair(&nvenc_input_args(false).iter().map(|s| s.to_string()).collect::<Vec<_>>(), "-pix_fmt", "yuv420p"));
         let n = video_args(&enc, "hevc_nvenc", 30, Purpose::Record);
         assert!(has_pair(&n, "-preset", "p4"));
         assert!(has_pair(&n, "-cq", "20"));

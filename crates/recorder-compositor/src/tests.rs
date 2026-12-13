@@ -522,3 +522,13 @@ fn bench_1080p_three_layers() {
     let ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters / 4) as f64;
     println!("scale_frame 1080p->180p thumbnail: {ms:.3} ms/frame");
 }
+
+#[test]
+fn worker_threads_leave_most_of_the_cpu_free() {
+    use crate::worker_threads;
+    assert_eq!(worker_threads(12), 4);
+    assert_eq!(worker_threads(16), 4);
+    assert_eq!(worker_threads(8), 2);
+    assert_eq!(worker_threads(4), 2);
+    assert_eq!(worker_threads(1), 2);
+}

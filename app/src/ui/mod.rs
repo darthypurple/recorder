@@ -95,6 +95,8 @@ pub struct RecorderApp {
     program_tex: Option<TextureHandle>,
     preview_tex: Option<TextureHandle>,
     tex_serial: u64,
+    /// When the preview picture last changed, to pick the redraw rate.
+    picture_changed: Option<Instant>,
     pub art_textures: HashMap<String, (String, TextureHandle)>,
 
     // Dialogs & panels.
@@ -180,6 +182,7 @@ impl RecorderApp {
             program_tex: None,
             preview_tex: None,
             tex_serial: 0,
+            picture_changed: None,
             art_textures: HashMap::new(),
             properties: None,
             settings_dialog: None,
@@ -412,6 +415,32 @@ impl RecorderApp {
 
     // --------------------------------------------------------------- per frame
 
+    /// Whether the canvas preview is on screen: the window is not minimized
+    /// and the Record page (or the advanced layout) is showing.
+    fn preview_visible(&self, ctx: &egui::Context) -> bool {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        !minimized && (simple::advanced(ctx) || self.simple.page == simple::Page::Record)
+    }
+
+    /// How soon to draw the window again. At the video frame rate while the
+    /// preview is moving; 30 per second while it is still (enough for the
+    /// audio meters); 10 per second on other pages and 2 while minimized,
+    /// where only the status line changes. Mouse and keyboard input always
+    /// redraw at once.
+    fn redraw_interval(&self, ctx: &egui::Context) -> Duration {
+        let fps = self.settings.video.fps.clamp(1, 120) as f64;
+        let per_sec = if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            2.0
+        } else if !self.preview_visible(ctx) {
+            10.0
+        } else if self.picture_changed.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+            fps
+        } else {
+            fps.min(30.0)
+        };
+        Duration::from_secs_f64(1.0 / per_sec)
+    }
+
     fn refresh_engine_state(&mut self, ctx: &egui::Context) {
         self.status = self.engine.status();
         self.frames = self.engine.frames();
@@ -421,8 +450,11 @@ impl RecorderApp {
         while let Ok((level, text)) = self.bg_rx.try_recv() {
             self.toast(level, text);
         }
-        if self.frames.serial != self.tex_serial {
+        // Upload a new picture only when it changed and is on screen; it is
+        // picked up as soon as the preview shows again.
+        if self.frames.serial != self.tex_serial && self.preview_visible(ctx) {
             self.tex_serial = self.frames.serial;
+            self.picture_changed = Some(Instant::now());
             if let Some(f) = &self.frames.program {
                 widgets::upload_frame(ctx, &mut self.program_tex, "program", f);
             }
@@ -1057,8 +1089,7 @@ impl eframe::App for RecorderApp {
         self.toasts_overlay(&ctx);
 
         self.after_frame(&ctx);
-        let fps = self.settings.video.fps.clamp(1, 120);
-        ctx.request_repaint_after(Duration::from_secs_f64(1.0 / fps as f64));
+        ctx.request_repaint_after(self.redraw_interval(&ctx));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

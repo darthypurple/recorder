@@ -15,11 +15,13 @@ mod args;
 mod pipeline;
 mod replay;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
+use parking_lot::Mutex;
 use recorder_core::{
     AudioBuffer, AudioFormat, Container, EncoderSettings, RecordingSettings, VideoEncoder, VideoFrame,
     VideoSettings,
@@ -40,6 +42,21 @@ pub enum OutputTarget {
     Stream { url: String },
 }
 
+/// Where an output's picture comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VideoInput {
+    /// Frames delivered with `push_video` (the compositor's picture).
+    #[default]
+    Frames,
+    /// ffmpeg captures a whole monitor itself on the graphics card (Windows Desktop
+    /// Duplication) and hands it straight to NVENC, so the picture never passes
+    /// through the CPU. NVENC recordings and replay buffers only, and the output
+    /// size must be the monitor's size. `output_index` is the monitor's output on the
+    /// default graphics adapter (see `recorder_capture::gpu_output`). Check
+    /// [`desktop_capture_works`] first.
+    Desktop { output_index: u32, show_cursor: bool },
+}
+
 #[derive(Clone, Debug)]
 pub struct OutputConfig {
     pub target: OutputTarget,
@@ -54,6 +71,8 @@ pub struct OutputConfig {
     /// `handler_name` in MP4/MOV); track 0 is the default track. FLV (RTMP streams and
     /// `.flv` files) can carry only one audio track, so only track 0 is kept there.
     pub audio_tracks: Vec<String>,
+    /// Where the picture comes from.
+    pub video_input: VideoInput,
 }
 
 /// Live statistics of an output.
@@ -75,13 +94,17 @@ pub struct OutputStats {
     pub stderr_tail: String,
 }
 
-/// One running ffmpeg encoder (recording or stream).
-pub struct Output {
-    pipe: Pipeline,
+/// What an output's ffmpeg is told to do, minus where it writes: enough to start
+/// it again for the next part of a paused GPU-captured recording.
+struct Plan {
+    cfg: OutputConfig,
+    codec: &'static str,
+    names: Vec<String>,
+    mp4_like: bool,
 }
 
-impl Output {
-    pub fn start(cfg: OutputConfig) -> Result<Output> {
+impl Plan {
+    fn new(cfg: OutputConfig) -> Result<Self> {
         let codec = resolve_codec(cfg.encoder.encoder)?;
         let flv = match &cfg.target {
             OutputTarget::File(_) => cfg.container == Container::Flv,
@@ -93,63 +116,261 @@ impl Output {
             log::info!("FLV carries one audio track; recording only \"{}\"", names[0]);
             names.truncate(1);
         }
-        let (purpose, muxer, dest) = match &cfg.target {
-            OutputTarget::File(path) => {
+        if cfg.video_input != VideoInput::Frames {
+            if !codec.ends_with("_nvenc") {
+                bail!("GPU screen capture needs an NVENC encoder, not {codec}");
+            }
+            if !matches!(cfg.target, OutputTarget::File(_)) {
+                bail!("GPU screen capture is for recordings only");
+            }
+        }
+        Ok(Self { cfg, codec, names, mp4_like })
+    }
+
+    fn desktop(&self) -> bool {
+        self.cfg.video_input != VideoInput::Frames
+    }
+
+    /// Start ffmpeg writing to `file` (or to the stream URL).
+    fn spawn(&self, file: Option<&Path>) -> Result<Pipeline> {
+        let cfg = &self.cfg;
+        let codec = self.codec;
+        let (purpose, muxer, dest) = match (&cfg.target, file) {
+            (OutputTarget::File(_), Some(path)) => {
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;
                 }
                 (Purpose::Record, args::file_muxer_args(cfg.container, codec), path.to_string_lossy().into_owned())
             }
-            OutputTarget::Stream { url } => {
+            (OutputTarget::File(path), None) => return self.spawn(Some(path)),
+            (OutputTarget::Stream { url }, _) => {
                 if url.trim().is_empty() {
-                    anyhow::bail!("stream URL is empty");
+                    bail!("stream URL is empty");
                 }
                 (Purpose::Stream, args::stream_muxer_args(url), url.clone())
             }
         };
-        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, names.len(), |audio_urls| {
-            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_urls);
-            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose));
+        let desktop = self.desktop();
+        Pipeline::spawn(&cfg.video, cfg.audio, self.names.len(), desktop, |audio_urls| {
+            let mut a = args::input_args(&cfg.video, &cfg.video_input, cfg.audio, codec, audio_urls);
+            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose, desktop));
             a.extend(args::audio_args(&cfg.encoder));
-            a.extend(args::audio_track_metadata_args(&names, mp4_like));
+            a.extend(args::audio_track_metadata_args(&self.names, self.mp4_like));
             a.extend(muxer);
             a.push(dest);
             a
-        })?;
-        Ok(Output { pipe })
+        })
+    }
+}
+
+/// A recording whose picture ffmpeg captures itself. ffmpeg cannot pause its
+/// capture, so pausing ends the current part and resuming starts a new one; the
+/// parts are joined into one file when the recording stops.
+struct Parts {
+    plan: Plan,
+    /// The finished recording. Also the first part's file.
+    path: PathBuf,
+    /// Part files in order.
+    files: Vec<PathBuf>,
+    /// None while paused.
+    current: Option<Pipeline>,
+    /// Parts still being finalized in the background.
+    finishing: Vec<JoinHandle<Result<()>>>,
+    /// Totals of the finished parts.
+    done: OutputStats,
+    /// A new part could not start.
+    error: Option<String>,
+}
+
+impl Parts {
+    fn pause(&mut self, paused: bool) {
+        if paused {
+            if let Some(mut pipe) = self.current.take() {
+                let st = pipe.stats();
+                self.done.duration += st.duration;
+                self.done.frames += st.frames;
+                self.done.bytes += st.bytes;
+                // Finalizing takes a moment; don't hold up the caller (the engine's
+                // audio and video threads wait on it).
+                self.finishing.push(std::thread::spawn(move || pipe.finish()));
+            }
+        } else if self.current.is_none() && self.error.is_none() {
+            let file = part_path(&self.path, self.files.len() + 1);
+            match self.plan.spawn(Some(&file)) {
+                Ok(pipe) => {
+                    self.current = Some(pipe);
+                    self.files.push(file);
+                }
+                Err(e) => self.error = Some(format!("could not resume recording: {e:#}")),
+            }
+        }
+    }
+
+    fn stats(&self) -> OutputStats {
+        let mut s = match &self.current {
+            Some(p) => p.stats(),
+            None => OutputStats::default(),
+        };
+        s.duration += self.done.duration;
+        s.frames += self.done.frames;
+        s.bytes += self.done.bytes;
+        if s.error.is_none() {
+            s.error.clone_from(&self.error);
+        }
+        s
+    }
+
+    fn finish(mut self) -> Result<()> {
+        let mut result = match self.current.take() {
+            Some(mut p) => p.finish(),
+            None => Ok(()),
+        };
+        for h in self.finishing.drain(..) {
+            let r = h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("finishing a part panicked")));
+            if result.is_ok() {
+                result = r;
+            }
+        }
+        if let Some(e) = self.error.take() {
+            log::warn!("{e}");
+        }
+        if self.files.len() > 1 {
+            // The first part was written under the final name; move it aside and join.
+            let first = part_path(&self.path, 1);
+            std::fs::rename(&self.path, &first).with_context(|| format!("renaming {}", self.path.display()))?;
+            self.files[0] = first;
+            join_parts(&self.plan, &self.files, &self.path)?;
+            for f in &self.files {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        result
+    }
+}
+
+/// `clip.mkv` → `clip.part2.mkv`.
+fn part_path(path: &Path, n: usize) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}.part{n}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.part{n}"),
+    };
+    path.with_file_name(name)
+}
+
+/// Join recorded parts into `dest` without re-encoding. On failure the parts
+/// are kept.
+fn join_parts(plan: &Plan, parts: &[PathBuf], dest: &Path) -> Result<()> {
+    let list = dest.with_extension("parts.txt");
+    let text: String = parts
+        .iter()
+        .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\\', "/").replace('\'', "'\\''")))
+        .collect();
+    std::fs::write(&list, text).with_context(|| format!("writing {}", list.display()))?;
+    let out = pipeline::ffmpeg_command()
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list)
+        .args(["-map", "0", "-c", "copy"])
+        .args(args::audio_track_metadata_args(&plan.names, plan.mp4_like))
+        .args(args::file_muxer_args(plan.cfg.container, plan.codec))
+        .arg(dest)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("failed to start ffmpeg to join the recording's parts")?;
+    let _ = std::fs::remove_file(&list);
+    if !out.status.success() {
+        bail!(
+            "joining the recording's parts failed; they are kept next to it\n{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+enum Running {
+    Frames(Pipeline),
+    Desktop(Box<Mutex<Parts>>),
+}
+
+/// One running ffmpeg encoder (recording or stream).
+pub struct Output {
+    running: Running,
+}
+
+impl Output {
+    pub fn start(cfg: OutputConfig) -> Result<Output> {
+        let plan = Plan::new(cfg)?;
+        let pipe = plan.spawn(None)?;
+        let running = match &plan.cfg.target {
+            OutputTarget::File(path) if plan.desktop() => Running::Desktop(Box::new(Mutex::new(Parts {
+                path: path.clone(),
+                files: vec![path.clone()],
+                current: Some(pipe),
+                finishing: Vec::new(),
+                done: OutputStats::default(),
+                error: None,
+                plan,
+            }))),
+            _ => Running::Frames(pipe),
+        };
+        Ok(Output { running })
+    }
+
+    /// Whether this output takes frames from `push_video` (false when ffmpeg
+    /// captures the screen itself).
+    pub fn wants_frames(&self) -> bool {
+        matches!(self.running, Running::Frames(_))
     }
 
     /// Queue a frame (must be `output_width × output_height`). Never blocks; drops when behind.
+    /// Ignored when ffmpeg captures the screen itself.
     pub fn push_video(&self, frame: &VideoFrame) {
-        self.pipe.push_video(frame);
+        if let Running::Frames(p) = &self.running {
+            p.push_video(frame);
+        }
     }
 
-    /// Queue audio for track 0 (the mix) in the configured format. Never blocks.
+    /// Queue mixer audio for track 0 (the full mix). Never blocks.
     pub fn push_audio(&self, buf: &AudioBuffer) {
-        self.pipe.push_audio(0, buf);
+        self.push_audio_track(0, buf);
     }
 
-    /// Queue audio for track `track` (index into [`OutputConfig::audio_tracks`]).
-    /// Out-of-range tracks (including tracks dropped for FLV) are ignored. Every track
-    /// should receive the same amount of audio; a track that stops receiving audio
-    /// while others continue is padded with silence. Never blocks.
+    /// Queue audio for track `track` (0 = the mix, then one per
+    /// [`OutputConfig::audio_tracks`] entry). Never blocks; ignored for
+    /// tracks the output does not have.
     pub fn push_audio_track(&self, track: usize, buf: &AudioBuffer) {
-        self.pipe.push_audio(track, buf);
+        match &self.running {
+            Running::Frames(p) => p.push_audio(track, buf),
+            Running::Desktop(parts) => {
+                if let Some(p) = &parts.lock().current {
+                    p.push_audio(track, buf);
+                }
+            }
+        }
     }
 
-    /// While paused, pushes are discarded and the paused interval is cut from the output.
+    /// Pause/resume: paused time is cut out of the recording.
     pub fn pause(&self, paused: bool) {
-        self.pipe.pause(paused);
+        match &self.running {
+            Running::Frames(p) => p.pause(paused),
+            Running::Desktop(parts) => parts.lock().pause(paused),
+        }
     }
 
     pub fn stats(&self) -> OutputStats {
-        self.pipe.stats()
+        match &self.running {
+            Running::Frames(p) => p.stats(),
+            Running::Desktop(parts) => parts.lock().stats(),
+        }
     }
 
-    /// Flush queued data, let ffmpeg finalize the file and wait for it (killed after 15 s).
+    /// Stop and finalize. Blocks until ffmpeg exits (up to a timeout, then kills it).
     /// Returns an error containing ffmpeg's last messages if it failed.
-    pub fn stop(mut self) -> Result<()> {
-        self.pipe.finish()
+    pub fn stop(self) -> Result<()> {
+        match self.running {
+            Running::Frames(mut p) => p.finish(),
+            Running::Desktop(parts) => parts.into_inner().finish(),
+        }
     }
 }
 
@@ -241,7 +462,7 @@ pub fn encoder_works(enc: VideoEncoder) -> bool {
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .args(args::pre_input_args(codec))
         .args(["-f", "lavfi", "-i", "color=c=black:s=320x240:r=30", "-frames:v", "10"])
-        .args(args::video_args(&settings, codec, 30, Purpose::Record))
+        .args(args::video_args(&settings, codec, 30, Purpose::Record, false))
         .args(["-f", "null", "-"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -285,6 +506,31 @@ pub fn gpu_colour_conversion() -> bool {
             .stderr(std::process::Stdio::null());
         let works = run_with_timeout(cmd, Duration::from_secs(10));
         log::info!("NVENC colour conversion on the {}", if works { "GPU (CUDA)" } else { "CPU" });
+        works
+    })
+}
+
+/// Whether ffmpeg can capture the screen on the graphics card and hand it
+/// straight to NVENC ([`VideoInput::Desktop`]). Tested once with a short
+/// capture; call early from a background thread so the first recording does
+/// not wait for it.
+pub fn desktop_capture_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        if !cfg!(windows) || !ffmpeg_has("h264_nvenc") {
+            return false;
+        }
+        let mut cmd = pipeline::ffmpeg_command();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i"])
+            .arg(args::desktop_capture_source(0, 30, false))
+            .args(["-frames:v", "3"])
+            .args(args::DESKTOP_NVENC_ARGS)
+            .args(["-c:v", "h264_nvenc", "-f", "null", "-"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let works = run_with_timeout(cmd, Duration::from_secs(10));
+        log::info!("GPU screen capture for NVENC {}", if works { "available" } else { "unavailable" });
         works
     })
 }
@@ -345,6 +591,7 @@ mod tests {
             filename_format: "rec %Y".into(),
             encoder: EncoderSettings::default(),
             separate_audio_tracks: true,
+            gpu_capture: true,
         };
         let p = recording_path(&settings);
         let year = chrono::Local::now().format("%Y").to_string();

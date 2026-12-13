@@ -364,6 +364,20 @@ impl RecorderApp {
             };
             ui.label(RichText::new(note).color(color).small());
         });
+        ui.add_space(8.0);
+        ui.checkbox(&mut r.gpu_capture, "Fast GPU recording");
+        ui.indent("gpu_capture_note", |ui| {
+            ui.label(
+                RichText::new(
+                    "When your scene is one whole screen recorded at full size with an NVIDIA \
+                     (NVENC) encoder, the graphics card records it directly, like the NVIDIA App \
+                     does, so games lose almost no FPS. Overlays, cropping or a smaller output \
+                     size use the normal path.",
+                )
+                .weak()
+                .small(),
+            );
+        });
         ui.add_space(10.0);
         ui.heading("Recording encoder");
         self.encoder_editor(ui, "rec_enc", &mut dlg.draft.recording.encoder, false);

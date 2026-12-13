@@ -94,6 +94,13 @@ fn find_window(id: &str) -> anyhow::Result<xcap::Window> {
 
 fn poll_loop(ctx: &ThreadCtx, mut grab: impl FnMut() -> anyhow::Result<xcap::image::RgbaImage>) {
     while !ctx.stopped() {
+        if !ctx.wanted() {
+            // Nobody needs pictures right now: don't copy any.
+            if !ctx.sleep(Duration::from_millis(50)) {
+                break;
+            }
+            continue;
+        }
         let tick = Instant::now();
         match grab() {
             Ok(img) => {
@@ -123,6 +130,14 @@ fn stream_display(ctx: &ThreadCtx, id: Option<&str>) -> bool {
     use std::sync::mpsc::RecvTimeoutError;
     let mut started_once = false;
     while !ctx.stopped() {
+        // Nobody needs pictures (window hidden, recording captures on the
+        // graphics card): hold no capture session and copy nothing.
+        if !ctx.wanted() {
+            if !ctx.sleep(Duration::from_millis(50)) {
+                break;
+            }
+            continue;
+        }
         let session = find_monitor(id).and_then(|m| {
             let opts = xcap::VideoRecorderOptions::default().fps(60);
             let (rec, rx) = m.video_recorder_with_options(opts)?;
@@ -145,10 +160,18 @@ fn stream_display(ctx: &ThreadCtx, id: Option<&str>) -> bool {
         };
         if !started_once {
             log::info!("screen capture: DXGI desktop duplication");
+        } else {
+            log::debug!("screen capture running");
         }
         started_once = true;
+        let mut idle = false;
         loop {
             if ctx.stopped() {
+                break;
+            }
+            if !ctx.wanted() {
+                log::debug!("screen capture paused: nothing needs it");
+                idle = true;
                 break;
             }
             match rx.recv_timeout(Duration::from_millis(100)) {
@@ -170,7 +193,7 @@ fn stream_display(ctx: &ThreadCtx, id: Option<&str>) -> bool {
             }
         }
         let _ = rec.stop();
-        if !ctx.stopped() && !ctx.sleep(Duration::from_millis(200)) {
+        if !idle && !ctx.stopped() && !ctx.sleep(Duration::from_millis(200)) {
             break;
         }
     }
@@ -245,4 +268,38 @@ pub fn create_window(
             })
         },
     )?))
+}
+
+/// The Desktop Duplication output showing `monitor` (None = primary), numbered
+/// the way ffmpeg's `ddagrab` numbers them: the outputs of the default graphics
+/// adapter. None when the monitor is on another adapter, is rotated, or is unknown.
+pub fn gpu_output(monitor: Option<&str>) -> Option<crate::GpuOutput> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+
+    let id = monitor.filter(|m| *m != crate::PORTAL_DEVICE_ID);
+    // xcap's monitor id is the HMONITOR handle, truncated to 32 bits.
+    let handle = find_monitor(id).ok()?.id().ok()?;
+    // SAFETY: plain DXGI enumeration calls on objects owned by this function.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let mut index = 0;
+        while let Ok(output) = adapter.EnumOutputs(index) {
+            let desc = output.GetDesc().ok()?;
+            if desc.Monitor.0 as usize as u32 == handle {
+                if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+                    return None;
+                }
+                let r = desc.DesktopCoordinates;
+                return Some(crate::GpuOutput {
+                    index,
+                    width: (r.right - r.left).max(0) as u32,
+                    height: (r.bottom - r.top).max(0) as u32,
+                });
+            }
+            index += 1;
+        }
+    }
+    None
 }

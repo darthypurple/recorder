@@ -18,6 +18,7 @@ mod simple;
 mod sources;
 mod status;
 mod theme;
+mod visibility;
 mod widgets;
 
 use std::collections::{HashMap, HashSet};
@@ -97,6 +98,8 @@ pub struct RecorderApp {
     tex_serial: u64,
     /// When the preview picture last changed, to pick the redraw rate.
     picture_changed: Option<Instant>,
+    /// The window was minimized or covered last frame (for logging changes).
+    was_hidden: bool,
     pub art_textures: HashMap<String, (String, TextureHandle)>,
 
     // Dialogs & panels.
@@ -183,6 +186,7 @@ impl RecorderApp {
             preview_tex: None,
             tex_serial: 0,
             picture_changed: None,
+            was_hidden: false,
             art_textures: HashMap::new(),
             properties: None,
             settings_dialog: None,
@@ -1037,13 +1041,29 @@ pub fn unique_name<'a>(base: &str, existing: impl Iterator<Item = &'a str> + Clo
 }
 
 impl eframe::App for RecorderApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.applied_theme != Some(self.settings.theme) {
             theme::apply(&ctx, self.settings.theme);
             self.applied_theme = Some(self.settings.theme);
         }
         self.refresh_engine_state(&ctx);
+        // While the window is on screen the engine keeps capturing and drawing
+        // for the preview, sizes and meters; hidden (minimized, or a full-screen
+        // game in front), it captures only what a recording needs. egui's own
+        // minimized flag isn't reliable here, so ask the window system too.
+        let hidden = visibility::window_hidden(frame).unwrap_or(false)
+            || ctx.input(|i| {
+                let v = i.viewport();
+                v.minimized == Some(true) || v.occluded == Some(true)
+            });
+        if hidden != self.was_hidden {
+            log::debug!("window {}", if hidden { "hidden" } else { "shown" });
+            self.was_hidden = hidden;
+        }
+        if !hidden {
+            self.engine.want_frames();
+        }
         self.handle_close_request(&ctx);
         self.handle_hotkeys(&ctx);
 

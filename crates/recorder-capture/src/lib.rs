@@ -67,7 +67,8 @@ pub fn create_video_source(cfg: &SourceConfig) -> anyhow::Result<Option<Box<dyn 
         }
         SourceKind::NowPlaying { .. }
         | SourceKind::AudioInput { .. }
-        | SourceKind::AudioOutput { .. } => return Ok(None),
+        | SourceKind::AudioOutput { .. }
+        | SourceKind::ApplicationAudio { .. } => return Ok(None),
     };
     Ok(Some(src))
 }

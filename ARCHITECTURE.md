@@ -128,3 +128,35 @@ impl MusicService {
 /// Video source for SourceKind::NowPlaying, rendered from MusicService data.
 pub fn create_now_playing_source(cfg: &SourceConfig, service: Arc<MusicService>) -> anyhow::Result<Option<Box<dyn VideoSource>>>;
 ```
+
+## Multi-track audio + application audio (v0.2)
+
+Recordings carry one audio track per audio source so they can be edited later.
+Track 1 (index 0) is always the full mix; tracks 2.. are each audio source,
+post-fader, named after the source. Controlled by
+`RecordingSettings::separate_audio_tracks` (default true). Music gets its own
+track by capturing the music player's audio with `SourceKind::ApplicationAudio`.
+
+### recorder-audio additions
+```rust
+/// Applications currently producing audio. Ids are stable across stream restarts:
+/// Linux "pw-app:<application.process.binary or application.name>", Windows "exe:<name.exe>".
+pub fn list_applications() -> Vec<DeviceInfo>;
+/// First application whose id or name contains `needle` (case-insensitive), e.g. "spotify", "chrome", "firefox".
+pub fn find_application(needle: &str) -> Option<DeviceInfo>;
+// create_audio_source also handles SourceKind::ApplicationAudio (silence until the app plays; re-attaches if the app restarts).
+
+pub struct MixOutput { pub master: AudioBuffer, pub tracks: Vec<(SourceId, AudioBuffer)> }
+impl Mixer {
+    /// Like `mix`, plus each source's post-fader signal (muted => silence), one entry per added source.
+    pub fn mix_tracks(&mut self, frames: usize, pts: Duration) -> MixOutput;
+}
+```
+
+### recorder-output additions
+```rust
+pub struct OutputConfig { /* ... */ pub audio_tracks: Vec<String> } // names; empty => single unnamed track. [0] is the mix.
+impl Output { pub fn push_audio_track(&self, track: usize, buf: &AudioBuffer); } // push_audio == track 0
+impl ReplayBuffer { pub fn push_audio_track(&self, track: usize, buf: &AudioBuffer); }
+```
+FLV (streaming) carries only track 0.

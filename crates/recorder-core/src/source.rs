@@ -56,17 +56,24 @@ pub enum SourceKind {
     AudioInput { device: Option<String> },
     /// Desktop audio (loopback / monitor of an output). None = default output.
     AudioOutput { device: Option<String> },
+    /// Audio from one application only (e.g. Spotify, or the browser playing
+    /// YouTube Music). `app` is a `DeviceInfo::id` from
+    /// `recorder_audio::list_applications`; None = not chosen yet.
+    ApplicationAudio { app: Option<String> },
 }
 
 impl SourceKind {
     pub fn has_video(&self) -> bool {
-        !matches!(self, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. })
+        !matches!(self, SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::ApplicationAudio { .. })
     }
 
     pub fn has_audio(&self) -> bool {
         matches!(
             self,
-            SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } | SourceKind::MediaFile { .. }
+            SourceKind::AudioInput { .. }
+                | SourceKind::AudioOutput { .. }
+                | SourceKind::ApplicationAudio { .. }
+                | SourceKind::MediaFile { .. }
         )
     }
 
@@ -84,6 +91,7 @@ impl SourceKind {
             SourceKind::NowPlaying { .. } => "Now Playing (Music)",
             SourceKind::AudioInput { .. } => "Audio Input Capture",
             SourceKind::AudioOutput { .. } => "Audio Output Capture",
+            SourceKind::ApplicationAudio { .. } => "Application Audio Capture",
         }
     }
 }

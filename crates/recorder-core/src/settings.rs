@@ -139,6 +139,9 @@ pub struct RecordingSettings {
     /// strftime-style pattern, e.g. "%Y-%m-%d %H-%M-%S".
     pub filename_format: String,
     pub encoder: EncoderSettings,
+    /// Record each audio source to its own named track (track 1 is always the
+    /// full mix), so they can be edited separately afterwards.
+    pub separate_audio_tracks: bool,
 }
 
 impl Default for RecordingSettings {
@@ -151,6 +154,7 @@ impl Default for RecordingSettings {
             container: Container::Mkv,
             filename_format: "%Y-%m-%d %H-%M-%S".into(),
             encoder: EncoderSettings::default(),
+            separate_audio_tracks: true,
         }
     }
 }

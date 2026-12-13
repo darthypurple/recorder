@@ -365,13 +365,15 @@ pub fn stop_replay(shared: &Shared) {
 
 pub fn save_replay(shared: &Shared) {
     let settings = shared.settings.read().clone();
+    let dir = settings.replay_buffer.save_dir(&settings.recording);
     let rs = RecordingSettings {
         filename_format: format!("Replay {}", settings.recording.filename_format),
+        directory: dir.clone(),
         ..settings.recording.clone()
     };
-    let path = recording_path(&rs);
-    let res = (|| -> anyhow::Result<()> {
-        ensure_dir(&settings.recording.directory)?;
+    let res = (|| -> anyhow::Result<std::path::PathBuf> {
+        ensure_dir(&dir)?;
+        let path = recording_path(&rs);
         // Take the buffer out while saving so the video/audio threads never
         // wait on disk I/O.
         let Some(rb) = shared.outputs.lock().replay.take() else {
@@ -379,10 +381,10 @@ pub fn save_replay(shared: &Shared) {
         };
         let r = rb.save(&path);
         shared.outputs.lock().replay = Some(rb);
-        r
+        r.map(|()| path)
     })();
     match res {
-        Ok(()) => shared.event(
+        Ok(path) => shared.event(
             EventLevel::Info,
             format!("Replay saved: {}", path.display()),
         ),

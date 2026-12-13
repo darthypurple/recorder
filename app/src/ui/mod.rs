@@ -2,6 +2,7 @@
 
 mod backdrop;
 mod bubbles;
+mod perf;
 mod clips;
 mod controls;
 mod devices;

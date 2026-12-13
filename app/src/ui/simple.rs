@@ -24,6 +24,7 @@ pub enum Page {
     #[default]
     Record,
     Clips,
+    Performance,
 }
 
 /// State for the minimal screen that lives only while the app runs.
@@ -33,6 +34,7 @@ pub struct SimpleState {
     /// Record page boxes can be moved and resized.
     pub edit_layout: bool,
     pub clips: clips::ClipsLib,
+    pub perf: super::perf::Perf,
     pub backdrop: super::backdrop::Backdrop,
     pub player: super::player::PlayerState,
     /// Free space on the recordings drive, refreshed every few seconds.
@@ -76,6 +78,7 @@ fn disk_free(_: &std::path::Path) -> Option<u64> {
 enum Icon {
     Record,
     Clips,
+    Performance,
     Settings,
 }
 
@@ -107,6 +110,13 @@ fn rail_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, dot: Op
         Icon::Clips => {
             for (dx, dy) in [(-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0), (5.0, 5.0)] {
                 p.rect_filled(Rect::from_center_size(c + vec2(dx, dy), vec2(8.0, 8.0)), 2, col);
+            }
+        }
+        Icon::Performance => {
+            // A small bar chart.
+            for (dx, h) in [(-6.0, 8.0), (0.0, 16.0), (6.0, 11.0)] {
+                let bar = Rect::from_min_max(pos2(c.x + dx - 2.0, c.y + 8.0 - h), pos2(c.x + dx + 2.0, c.y + 8.0));
+                p.rect_filled(bar, 1, col);
             }
         }
         Icon::Settings => {
@@ -387,6 +397,10 @@ impl RecorderApp {
                     self.open_recordings_folder();
                 }
             }
+            Page::Performance => {
+                let info = self.perf_info();
+                super::perf::page(&mut b, &mut self.simple.perf, &info);
+            }
         }
     }
 
@@ -454,6 +468,32 @@ impl RecorderApp {
         }
     }
 
+    /// What the Performance page shows about the video pipeline.
+    fn perf_info(&mut self) -> super::perf::VideoInfo {
+        let st = &self.status;
+        let v = &self.settings.video;
+        let dir = self.settings.recording.directory.clone();
+        let fresh = self.simple.disk.map(|(t, _)| t.elapsed() < Duration::from_secs(10)).unwrap_or(false);
+        if !fresh {
+            self.simple.disk = Some((Instant::now(), disk_free(&dir)));
+        }
+        super::perf::VideoInfo {
+            fps: st.fps,
+            target_fps: v.fps,
+            render_ms: st.render_ms,
+            skipped: st.skipped_frames,
+            total: st.total_frames,
+            canvas: (v.base_width, v.base_height),
+            output: (v.output_width, v.output_height),
+            encoder: self.settings.recording.encoder.encoder.label(),
+            recording: st
+                .recording
+                .as_ref()
+                .map(|r| (r.dropped, r.frames)),
+            disk_free: self.simple.disk.and_then(|(_, f)| f),
+        }
+    }
+
     fn nav_rail(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0, theme::deep_alpha(215));
@@ -473,6 +513,10 @@ impl RecorderApp {
         ui.add_space(6.0);
         if rail_item(ui, Icon::Clips, "Clips", page == Page::Clips, None).clicked() {
             self.simple.page = Page::Clips;
+        }
+        ui.add_space(6.0);
+        if rail_item(ui, Icon::Performance, "Performance", page == Page::Performance, None).clicked() {
+            self.simple.page = Page::Performance;
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.add_space(10.0);

@@ -30,6 +30,59 @@ fn render_scene(
     compositor.render(scene, frames, pts)
 }
 
+/// Identity of everything a rendered frame depends on. When it matches the
+/// previous tick the last frame is reused unchanged instead of being drawn
+/// again: identical pixels, no work.
+#[derive(PartialEq)]
+struct RenderKey {
+    collection: SceneCollection,
+    studio: bool,
+    canvas: (u32, u32),
+    /// Each source's current frame buffer, by address and size. Sources hand
+    /// back the same buffer until they have a new picture.
+    frames: Vec<(SourceId, usize, u32, u32)>,
+}
+
+impl RenderKey {
+    fn new(
+        collection: &SceneCollection,
+        studio: bool,
+        canvas: (u32, u32),
+        frames: &HashMap<SourceId, VideoFrame>,
+    ) -> Self {
+        let mut f: Vec<_> = frames
+            .iter()
+            .map(|(id, fr)| (*id, Arc::as_ptr(&fr.data) as usize, fr.width, fr.height))
+            .collect();
+        f.sort_unstable_by_key(|e| e.0);
+        Self { collection: collection.clone(), studio, canvas, frames: f }
+    }
+}
+
+/// The last rendered frames, kept for reuse.
+struct LastRender {
+    key: RenderKey,
+    program: VideoFrame,
+    preview: Option<VideoFrame>,
+    /// `program` scaled to the output size, made on first need.
+    scaled: Option<VideoFrame>,
+}
+
+/// `program` at the output size: itself, the cached copy, or a new scale.
+fn output_frame(program: &VideoFrame, cache: &mut Option<VideoFrame>, ow: u32, oh: u32) -> VideoFrame {
+    if program.width == ow && program.height == oh {
+        return program.clone();
+    }
+    match cache {
+        Some(f) if f.width == ow && f.height == oh => f.clone(),
+        _ => {
+            let f = scale_frame(program, ow, oh);
+            *cache = Some(f.clone());
+            f
+        }
+    }
+}
+
 pub fn run(shared: Arc<Shared>) {
     let empty = Scene::new("empty");
     let mut compositor: Option<(Compositor, u32, u32)> = None;
@@ -47,6 +100,7 @@ pub fn run(shared: Arc<Shared>) {
     let mut skipped: u64 = 0;
     let mut total: u64 = 0;
     let mut serial: u64 = 0;
+    let mut last: Option<LastRender> = None;
     let mut fps_window = (Instant::now(), 0u32);
     let mut render_acc = (Duration::ZERO, 0u32);
 
@@ -121,56 +175,67 @@ pub fn run(shared: Arc<Shared>) {
             last_program = collection.program_scene;
         }
 
-        let program_raw = render_scene(
-            comp,
-            &collection,
-            collection.program_scene,
-            &frames,
-            pts,
-            &empty,
-        );
-        let mut program = program_raw.clone();
-        if let Some(tr) = &transition {
-            let t =
-                t0.duration_since(tr.start).as_secs_f32() / tr.duration.as_secs_f32().max(0.001);
-            if t >= 1.0 {
-                transition = None;
-            } else {
-                let from = render_scene(comp, &collection, Some(tr.from), &frames, pts, &empty);
-                program = comp.transition(&from, &program_raw, tr.kind, t.clamp(0.0, 1.0));
+        let key = RenderKey::new(&collection, studio, (bw, bh), &frames);
+        let reuse = transition.is_none() && last.as_ref().is_some_and(|l| l.key == key);
+        let changed = !reuse;
+        if !reuse {
+            let program_raw = render_scene(
+                comp,
+                &collection,
+                collection.program_scene,
+                &frames,
+                pts,
+                &empty,
+            );
+            let mut program = program_raw.clone();
+            if let Some(tr) = &transition {
+                let t = t0.duration_since(tr.start).as_secs_f32()
+                    / tr.duration.as_secs_f32().max(0.001);
+                if t >= 1.0 {
+                    transition = None;
+                } else {
+                    let from = render_scene(comp, &collection, Some(tr.from), &frames, pts, &empty);
+                    program = comp.transition(&from, &program_raw, tr.kind, t.clamp(0.0, 1.0));
+                }
             }
+
+            let preview = if studio {
+                if collection.preview_scene == collection.program_scene {
+                    Some(program_raw)
+                } else {
+                    Some(render_scene(
+                        comp,
+                        &collection,
+                        collection.preview_scene,
+                        &frames,
+                        pts,
+                        &empty,
+                    ))
+                }
+            } else {
+                None
+            };
+            // Mid-transition frames are never reused: `reuse` above requires
+            // no transition in progress.
+            last = Some(LastRender { key, program, preview, scaled: None });
         }
+        let Some(cur) = last.as_mut() else {
+            continue;
+        };
+        let mut program = cur.program.clone();
         program.pts = pts;
+        let preview = cur.preview.clone();
 
-        let preview = if studio {
-            if collection.preview_scene == collection.program_scene {
-                Some(program_raw)
-            } else {
-                Some(render_scene(
-                    comp,
-                    &collection,
-                    collection.preview_scene,
-                    &frames,
-                    pts,
-                    &empty,
-                ))
-            }
-        } else {
-            None
-        };
-
-        // Scale to output resolution and deliver.
+        // Scale to output resolution and deliver, only when something records.
         let (ow, oh) = (v.output_width.max(2), v.output_height.max(2));
-        let mut out = if program.width == ow && program.height == oh {
-            program.clone()
-        } else {
-            scale_frame(&program, ow, oh)
-        };
-        out.pts = pts;
+        let mut out = None;
         {
             let outputs = shared.outputs.lock();
             if !outputs.is_empty() {
-                outputs.push_video(&out);
+                let mut f = output_frame(&cur.program, &mut cur.scaled, ow, oh);
+                f.pts = pts;
+                outputs.push_video(&f);
+                out = Some(f);
             }
         }
         k += 1;
@@ -185,7 +250,7 @@ pub fn run(shared: Arc<Shared>) {
             let missing = (behind - k).min(fps as u64 * 2);
             let outputs = shared.outputs.lock();
             for i in 0..missing {
-                if !outputs.is_empty() {
+                if let (false, Some(out)) = (outputs.is_empty(), &out) {
                     let mut dup = out.clone();
                     dup.pts = base_pts + Duration::from_secs_f64((k + i) as f64 * interval);
                     outputs.push_video(&dup);
@@ -201,8 +266,10 @@ pub fn run(shared: Arc<Shared>) {
         render_acc.1 += 1;
         fps_window.1 += 1;
 
-        serial += 1;
-        {
+        // A new serial makes the UI upload the picture again; skip it when
+        // the picture is the same.
+        if changed {
+            serial += 1;
             let mut f = shared.frames.lock();
             f.program = Some(program);
             f.preview = preview;
@@ -226,4 +293,44 @@ pub fn run(shared: Arc<Shared>) {
         }
     }
     log::debug!("video thread exiting");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_only_when_nothing_changed() {
+        let collection = SceneCollection::default();
+        let id = SourceId::new();
+        let frame = VideoFrame::solid(4, 2, [1, 2, 3, 255], Duration::ZERO);
+        let mut frames = HashMap::from([(id, frame.clone())]);
+        let a = RenderKey::new(&collection, false, (1920, 1080), &frames);
+
+        // Same buffer handed back again (and a new timestamp): reuse.
+        frames.insert(id, VideoFrame { pts: Duration::from_secs(1), ..frame.clone() });
+        assert!(a == RenderKey::new(&collection, false, (1920, 1080), &frames));
+
+        // A new picture from the source: draw again.
+        frames.insert(id, VideoFrame::solid(4, 2, [1, 2, 3, 255], Duration::ZERO));
+        assert!(a != RenderKey::new(&collection, false, (1920, 1080), &frames));
+
+        // Canvas size or studio mode changed: draw again.
+        frames.insert(id, frame);
+        assert!(a == RenderKey::new(&collection, false, (1920, 1080), &frames));
+        assert!(a != RenderKey::new(&collection, false, (1280, 720), &frames));
+        assert!(a != RenderKey::new(&collection, true, (1920, 1080), &frames));
+    }
+
+    #[test]
+    fn scales_once_per_picture() {
+        let program = VideoFrame::solid(64, 36, [9, 9, 9, 255], Duration::ZERO);
+        let mut cache = None;
+        let a = output_frame(&program, &mut cache, 32, 18);
+        let b = output_frame(&program, &mut cache, 32, 18);
+        assert_eq!((a.width, a.height), (32, 18));
+        assert!(Arc::ptr_eq(&a.data, &b.data), "second call reuses the scaled frame");
+        let same = output_frame(&program, &mut cache, 64, 36);
+        assert!(Arc::ptr_eq(&same.data, &program.data), "no scaling at the canvas size");
+    }
 }

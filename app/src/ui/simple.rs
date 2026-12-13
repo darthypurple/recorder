@@ -159,38 +159,40 @@ pub fn set_advanced(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(ADVANCED), on));
 }
 
-/// Wordmark: "Hug UI" in white, double-struck when a font allows.
+/// Wordmark: "ℍ𝕦𝕘 𝕌𝕀" in white double-struck letters. It ships as a picture
+/// (rendered at 4x from Cambria Math) so it looks the same on every system.
 fn logo(ui: &mut egui::Ui) {
+    const PNG: &[u8] = include_bytes!("../../assets/brand/hug-ui-logo.png");
+    const SCALE: f32 = 4.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::unique("hug_ui_logo_texture");
+    let tex = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(id)).unwrap_or_else(|| {
+        let tex = image::load_from_memory(PNG).ok().map(|img| {
+            let img = img.to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            ctx.load_texture(
+                "hug_ui_logo",
+                egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                egui::TextureOptions {
+                    mipmap_mode: Some(egui::TextureFilter::Linear),
+                    ..egui::TextureOptions::LINEAR
+                },
+            )
+        });
+        ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
     let p = ui.painter_at(rect);
-    // Both words in white.
-    let grey = Color32::WHITE;
-    // Double-struck letters (like ℍ𝕦𝕘) when a font for them is installed.
-    let (font, lead_text, rest_text) = if theme::has_logo_font() {
-        (
-            FontId::new(34.0, egui::FontFamily::Name(theme::LOGO_FAMILY.into())),
-            "ℍ𝕦𝕘 ",
-            "𝕌𝕀",
-        )
-    } else {
-        (FontId::proportional(32.0), "Hug ", "UI")
+    let Some(tex) = tex else {
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Hug UI", FontId::proportional(32.0), Color32::WHITE);
+        return;
     };
-    let lead = p.layout_no_wrap(lead_text.into(), font.clone(), Color32::WHITE);
-    let rest = p.layout_no_wrap(rest_text.into(), font, grey);
-    let total = lead.size().x + rest.size().x;
-    let left = rect.center().x - total / 2.0;
-    // Centre on the drawn letters, not the line box: math fonts have very
-    // tall line metrics.
-    let ink = lead.mesh_bounds.union(rest.mesh_bounds.translate(vec2(lead.size().x, 0.0)));
-    let top = rect.center().y - ink.center().y;
+    let size = tex.resolution_vec2() / SCALE;
+    let img = Rect::from_center_size(rect.center(), size);
     // Dark see-through pill behind the wordmark so it reads on any background.
-    let pill = ink.translate(vec2(left, top)).expand2(vec2(20.0, 12.0));
-    p.rect_filled(pill, 12, theme::glass());
-    // The font ships one weight here; a slight double draw gives "Hug" more weight.
-    for dx in [0.0, 0.8] {
-        p.galley(egui::pos2(left + dx, top), lead.clone(), Color32::WHITE);
-    }
-    p.galley(egui::pos2(left + lead.size().x, top), rest, grey);
+    p.rect_filled(img.expand2(vec2(20.0, 12.0)), 12, theme::glass());
+    p.image(tex.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
 /// A rounded, outlined box with a centred title.
@@ -401,12 +403,20 @@ impl RecorderApp {
     /// View → Background submenu.
     pub fn background_menu(&mut self, ui: &mut egui::Ui) {
         let gif = self.simple.backdrop.active() || super::backdrop::gif_path().exists();
-        if ui.radio(!gif, "Night sky").clicked() {
-            let _ = std::fs::remove_file(super::backdrop::gif_path());
+        let beach = gif && super::backdrop::is_default();
+        if ui.radio(beach, "Beach (default)").clicked() {
+            if let Err(e) = super::backdrop::use_default() {
+                self.toast(crate::engine::EventLevel::Error, format!("Could not set the background: {e}"));
+            }
             self.simple.backdrop.reload();
             ui.close();
         }
-        if ui.radio(gif, "Animated GIF…").on_hover_text("Pick a GIF to play behind the app").clicked() {
+        if ui.radio(!gif, "Night sky").clicked() {
+            let _ = super::backdrop::use_night_sky();
+            self.simple.backdrop.reload();
+            ui.close();
+        }
+        if ui.radio(gif && !beach, "Animated GIF…").on_hover_text("Pick a GIF to play behind the app").clicked() {
             ui.close();
             if let Some(file) = rfd::FileDialog::new().add_filter("GIF", &["gif"]).pick_file() {
                 match super::backdrop::install(&file) {

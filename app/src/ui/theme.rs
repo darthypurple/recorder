@@ -179,41 +179,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         .or_default()
         .insert(0, NAME.to_owned());
     add_system_fallbacks(&mut fonts);
-    add_logo_font(&mut fonts);
     ctx.set_fonts(fonts);
-}
-
-/// Font family for the double-struck ("blackboard bold") wordmark.
-pub const LOGO_FAMILY: &str = "logo";
-static LOGO_FONT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether a font with double-struck letters was found for the logo.
-pub fn has_logo_font() -> bool {
-    LOGO_FONT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Cambria Math (face 1 of cambria.ttc, shipped with Windows) has the
-/// double-struck alphabet. It is read from the system, not bundled.
-#[cfg_attr(not(windows), allow(unused_variables))]
-fn add_logo_font(fonts: &mut egui::FontDefinitions) {
-    #[cfg(windows)]
-    {
-        let path = std::env::var_os("WINDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "C:\\Windows".into())
-            .join("Fonts")
-            .join("cambria.ttc");
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = egui::FontData::from_owned(bytes);
-            data.index = 1;
-            fonts.font_data.insert("system:cambria-math".into(), std::sync::Arc::new(data));
-            fonts.families.insert(
-                egui::FontFamily::Name(LOGO_FAMILY.into()),
-                vec!["system:cambria-math".into(), "Inter".into()],
-            );
-            LOGO_FONT.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
 }
 
 /// Japanese / Chinese and Korean glyphs (song titles, file names) from the

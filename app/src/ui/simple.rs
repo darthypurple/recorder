@@ -579,14 +579,20 @@ impl RecorderApp {
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
             let w = col.available_width();
-            group(&mut col, w, "Recording volume", |ui| {
-                ui.columns(2, |c| {
-                    self.simple_volume(&mut c[0], "Mic", mic);
-                    self.simple_volume(&mut c[1], "Game", game);
+            egui::ScrollArea::vertical()
+                .id_salt("simple_side_scroll")
+                .show(&mut col, |col| {
+                    group(col, w, "Recording volume", |ui| {
+                        ui.columns(2, |c| {
+                            self.simple_volume(&mut c[0], "Mic", mic);
+                            self.simple_volume(&mut c[1], "Game", game);
+                        });
+                    });
+                    col.add_space(12.0);
+                    self.simple_replay_card(col, w);
+                    col.add_space(12.0);
+                    self.simple_audio_sources_card(col, w);
                 });
-            });
-            col.add_space(12.0);
-            self.simple_replay_card(&mut col, w);
             egui::Rect::from_min_max(area.min, egui::pos2(right.left(), area.bottom()))
         } else {
             area
@@ -651,6 +657,8 @@ impl RecorderApp {
                         });
                         ui.add_space(12.0);
                         self.simple_replay_card(ui, width.min(360.0));
+                        ui.add_space(12.0);
+                        self.simple_audio_sources_card(ui, width.min(360.0));
                         ui.add_space(4.0);
                     }
                     ui.add_space(10.0);
@@ -705,5 +713,100 @@ impl RecorderApp {
             }
             ui.ctx().request_repaint();
         }
+    }
+}
+
+impl RecorderApp {
+    /// Every audio source with a live meter, its recording track and a mute
+    /// button, so it's clear what Instant Replay and recordings will capture.
+    fn simple_audio_sources_card(&mut self, ui: &mut egui::Ui, width: f32) {
+        let channels = self.collection.mixer.clone();
+        let tracks = self.audio_track_numbers();
+        let mut toggle_mute: Option<SourceId> = None;
+        group(ui, width, "Audio Sources", |ui| {
+            if channels.is_empty() {
+                ui.label(RichText::new("No audio sources yet").weak());
+                return;
+            }
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                for ch in &channels {
+                    let Some(src) = self.collection.source(ch.source).cloned() else {
+                        continue;
+                    };
+                    let levels = self.status.levels.get(&ch.source).copied().unwrap_or_default();
+                    let hold = self.update_peak_hold(Some(ch.source), &levels);
+                    let health = self.source_health(ch.source);
+
+                    ui.horizontal(|ui| {
+                        let mut name = RichText::new(&src.name).strong();
+                        if ch.muted {
+                            name = name.weak();
+                        }
+                        ui.label(name);
+                        ui.label(RichText::new(audio_kind_label(&src.kind)).small().weak());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if ch.muted { "Muted" } else { "Mute" };
+                            let mut text = RichText::new(label);
+                            if ch.muted {
+                                text = text.color(theme::DANGER);
+                            }
+                            if ui
+                                .add(egui::Button::new(text).selected(ch.muted))
+                                .on_hover_text("Mute or unmute this source in recordings and replays")
+                                .clicked()
+                            {
+                                toggle_mute = Some(ch.source);
+                            }
+                        });
+                    });
+                    super::mixer::meter(ui, &levels, hold);
+                    ui.horizontal_wrapped(|ui| {
+                        let mut tags: Vec<String> = Vec::new();
+                        if let Some(n) = tracks.as_ref().and_then(|t| t.get(&ch.source)) {
+                            tags.push(format!("Track {n}"));
+                        }
+                        if ch.noise_suppression_for(&src.kind) {
+                            tags.push("Noise suppression".into());
+                        }
+                        match &health {
+                            super::sources::SourceHealth::Error(_) => tags.push("Error".into()),
+                            super::sources::SourceHealth::Pending => tags.push("Starting…".into()),
+                            _ => {}
+                        }
+                        if !tags.is_empty() {
+                            let tag = ui.label(RichText::new(tags.join(" · ")).small().weak());
+                            if let super::sources::SourceHealth::Error(e) = &health {
+                                tag.on_hover_text(e);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+            if tracks.is_some() {
+                ui.label(
+                    RichText::new("Track 1 is the full mix; each source also gets its own track")
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+
+        if let Some(id) = toggle_mute {
+            if let Some(m) = self.collection.mixer.iter_mut().find(|m| m.source == id) {
+                m.muted = !m.muted;
+            }
+        }
+    }
+}
+
+/// Short type label for an audio source.
+fn audio_kind_label(kind: &SourceKind) -> &'static str {
+    match kind {
+        SourceKind::AudioInput { .. } => "Microphone",
+        SourceKind::AudioOutput { .. } => "Desktop audio",
+        SourceKind::ApplicationAudio { .. } => "App audio",
+        SourceKind::MediaFile { .. } => "Media file",
+        _ => "Audio",
     }
 }

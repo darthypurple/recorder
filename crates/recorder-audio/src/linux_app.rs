@@ -14,11 +14,11 @@
 //! simply produces nothing (the mixer pads silence) while the app is silent or
 //! not running, and picks it up again when it starts playing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use recorder_core::{AudioFormat, AudioSource, DeviceInfo};
@@ -132,30 +132,82 @@ fn matches(s: &AppStream, app: &str) -> bool {
 
 type Attached = Vec<(String, Box<dyn AudioSource>)>;
 
+/// A stream counts as playing if it delivered audio this recently; quieter
+/// streams no longer hold back the others.
+const STREAM_IDLE: Duration = Duration::from_millis(150);
+/// Per-stream backlog limit (oldest audio is dropped beyond it).
+const STREAM_MAX_BACKLOG: Duration = Duration::from_millis(300);
+
+/// Audio received from one attached stream, waiting to be summed.
+struct Pending {
+    buf: VecDeque<f32>,
+    last_data: Instant,
+}
+
 /// `AudioSource` summing every currently attached stream of one application.
+///
+/// Each stream is its own `pw-cat` process delivering chunks on its own
+/// schedule, so audio is buffered per stream and only the span every playing
+/// stream has delivered is summed. (Summing whatever each delivered in one
+/// call put the streams' chunks one after another instead of on top of each
+/// other, doubling the audio and making the mixer trim it: choppy sound.)
 struct AppSource {
     fmt: AudioFormat,
     attached: Arc<Mutex<Attached>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     scratch: Vec<f32>,
+    pending: BTreeMap<String, Pending>,
 }
 
 impl AudioSource for AppSource {
     fn drain(&mut self, out: &mut Vec<f32>) {
         let Ok(mut attached) = self.attached.try_lock() else { return };
-        let start = out.len();
-        for (_, src) in attached.iter_mut() {
+        let now = Instant::now();
+        let ch = self.fmt.channels.max(1) as usize;
+        let max_backlog =
+            (self.fmt.sample_rate as f32 * STREAM_MAX_BACKLOG.as_secs_f32()) as usize * ch;
+        // Collect what each stream delivered since the last call.
+        for (target, src) in attached.iter_mut() {
             self.scratch.clear();
             src.drain(&mut self.scratch);
-            // Streams share the graph clock; sum them aligned at the block start.
-            let have = out.len() - start;
-            for (i, s) in self.scratch.iter().enumerate() {
-                if i < have {
-                    out[start + i] += *s;
-                } else {
-                    out.push(*s);
-                }
+            let p = self
+                .pending
+                .entry(target.clone())
+                .or_insert_with(|| Pending { buf: VecDeque::new(), last_data: now });
+            if !self.scratch.is_empty() {
+                p.buf.extend(self.scratch.iter().copied());
+                p.last_data = now;
+            }
+            if p.buf.len() > max_backlog {
+                let excess = (p.buf.len() - max_backlog) / ch * ch;
+                p.buf.drain(..excess);
+            }
+        }
+        // Forget streams that were detached.
+        self.pending.retain(|t, _| attached.iter().any(|(a, _)| a == t));
+        drop(attached);
+
+        // Sum only the span every playing stream has already delivered.
+        let playing = |p: &Pending| now.duration_since(p.last_data) < STREAM_IDLE;
+        let ready = self
+            .pending
+            .values()
+            .filter(|p| playing(p))
+            .map(|p| p.buf.len())
+            .min()
+            .unwrap_or(0)
+            / ch
+            * ch;
+        if ready == 0 {
+            return;
+        }
+        let start = out.len();
+        out.resize(start + ready, 0.0);
+        for p in self.pending.values_mut() {
+            let take = ready.min(p.buf.len());
+            for (o, s) in out[start..start + take].iter_mut().zip(p.buf.drain(..take)) {
+                *o += s;
             }
         }
     }
@@ -249,7 +301,14 @@ pub fn app_capture(app: &str, fmt: AudioFormat) -> anyhow::Result<Box<dyn AudioS
             }
         })?
     };
-    Ok(Box::new(AppSource { fmt, attached, stop, thread: Some(thread), scratch: Vec::new() }))
+    Ok(Box::new(AppSource {
+        fmt,
+        attached,
+        stop,
+        thread: Some(thread),
+        scratch: Vec::new(),
+        pending: BTreeMap::new(),
+    }))
 }
 
 #[cfg(test)]
@@ -358,5 +417,74 @@ mod tests {
         assert!(matches(&streams[1], "pw-app:chrome"));
         assert!(matches(&streams[1], "chrome"));
         assert!(!matches(&streams[1], "pw-app:chromium"));
+    }
+}
+
+#[cfg(test)]
+mod summing_tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    use recorder_core::{AudioFormat, AudioSource};
+
+    use super::{AppSource, Attached};
+
+    /// Delivers a scripted chunk (possibly empty) on each drain call.
+    struct Scripted {
+        chunks: VecDeque<Vec<f32>>,
+    }
+
+    impl AudioSource for Scripted {
+        fn drain(&mut self, out: &mut Vec<f32>) {
+            if let Some(c) = self.chunks.pop_front() {
+                out.extend(c);
+            }
+        }
+        fn format(&self) -> AudioFormat {
+            AudioFormat { sample_rate: 48_000, channels: 1 }
+        }
+    }
+
+    fn source(streams: Vec<Vec<Vec<f32>>>) -> AppSource {
+        let attached: Attached = streams
+            .into_iter()
+            .enumerate()
+            .map(|(i, chunks)| {
+                (i.to_string(), Box::new(Scripted { chunks: chunks.into() }) as Box<dyn AudioSource>)
+            })
+            .collect();
+        AppSource {
+            fmt: AudioFormat { sample_rate: 48_000, channels: 1 },
+            attached: Arc::new(Mutex::new(attached)),
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            scratch: Vec::new(),
+            pending: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn streams_delivering_at_different_times_are_summed_not_concatenated() {
+        // Stream A delivers on even calls, stream B on odd calls: 4 samples
+        // of real time each, values 1.0 and 10.0.
+        let a = vec![vec![1.0; 4], vec![], vec![1.0; 4], vec![]];
+        let b = vec![vec![], vec![10.0; 4], vec![], vec![10.0; 4]];
+        let mut src = source(vec![a, b]);
+        let mut out = Vec::new();
+        for _ in 0..4 {
+            src.drain(&mut out);
+        }
+        // 8 samples of real time came in, so 8 go out, each the sum.
+        assert_eq!(out, vec![11.0; 8]);
+    }
+
+    #[test]
+    fn a_single_stream_passes_straight_through() {
+        let mut src = source(vec![vec![vec![0.5; 3], vec![0.25; 2]]]);
+        let mut out = Vec::new();
+        src.drain(&mut out);
+        src.drain(&mut out);
+        assert_eq!(out, vec![0.5, 0.5, 0.5, 0.25, 0.25]);
     }
 }

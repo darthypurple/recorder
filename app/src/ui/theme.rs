@@ -59,6 +59,35 @@ pub fn accent() -> Color32 {
     palette().accent
 }
 
+/// The app colour picked in Settings → General, as a hue (0..1). None means
+/// automatic: colours follow the background.
+static UI_HUE: std::sync::RwLock<Option<f32>> = std::sync::RwLock::new(None);
+
+pub fn ui_hue() -> Option<f32> {
+    *UI_HUE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets the chosen hue; true if it changed.
+pub fn set_ui_hue(h: Option<f32>) -> bool {
+    let mut cur = UI_HUE.write().unwrap_or_else(|e| e.into_inner());
+    let changed = *cur != h;
+    *cur = h;
+    changed
+}
+
+/// Recolours one of the night sky's built-in purple colours to the chosen hue,
+/// keeping its brightness and saturation. Unchanged when the hue is automatic.
+fn sky_tint(c: Color32) -> Color32 {
+    match ui_hue() {
+        None => c,
+        Some(h) => {
+            let mut x = egui::ecolor::HsvaGamma::from(c);
+            x.h = h;
+            Color32::from(x)
+        }
+    }
+}
+
 /// See-through tinted fill behind boxes so white text reads on any background.
 pub fn glass() -> Color32 {
     let d = palette().deep;
@@ -263,8 +292,8 @@ pub fn paint_night_sky(ctx: &egui::Context, painter: &egui::Painter, rect: egui:
     let (w, h) = (rect.width(), rect.height());
 
     // Sky: purple at the top fading to near-black at the bottom.
-    let top = Color32::from_rgb(0x1c, 0x0c, 0x28);
-    let bottom = Color32::from_rgb(0x06, 0x03, 0x0a);
+    let top = sky_tint(Color32::from_rgb(0x1c, 0x0c, 0x28));
+    let bottom = sky_tint(Color32::from_rgb(0x06, 0x03, 0x0a));
     let mut sky = egui::Mesh::default();
     sky.colored_vertex(rect.left_top(), top);
     sky.colored_vertex(rect.right_top(), top);
@@ -286,7 +315,7 @@ pub fn paint_night_sky(ctx: &egui::Context, painter: &egui::Painter, rect: egui:
         painter.circle_filled(
             egui::pos2(x, y),
             0.5 + 1.3 * b * b,
-            Color32::from_rgba_unmultiplied(255, tint, 255, alpha),
+            sky_tint(Color32::from_rgba_unmultiplied(255, tint, 255, alpha)),
         );
     }
 
@@ -298,14 +327,14 @@ pub fn paint_night_sky(ctx: &egui::Context, painter: &egui::Painter, rect: egui:
         painter.circle_filled(
             c,
             r * (1.0 + 1.8 * (1.0 - k)),
-            Color32::from_rgba_unmultiplied(220, 80, 235, (2.0 + 7.0 * k * k) as u8),
+            sky_tint(Color32::from_rgba_unmultiplied(220, 80, 235, (2.0 + 7.0 * k * k) as u8)),
         );
     }
-    painter.circle_filled(c, r, Color32::from_rgb(0xee, 0xa6, 0xf2));
+    painter.circle_filled(c, r, sky_tint(Color32::from_rgb(0xee, 0xa6, 0xf2)));
     painter.circle_filled(
         c + egui::vec2(-0.18, -0.18) * r,
         r * 0.72,
-        Color32::from_rgba_unmultiplied(255, 228, 255, 90),
+        sky_tint(Color32::from_rgba_unmultiplied(255, 228, 255, 90)),
     );
     // A few soft maria so it reads as a moon, not a dot.
     for (dx, dy, rr) in [
@@ -317,15 +346,15 @@ pub fn paint_night_sky(ctx: &egui::Context, painter: &egui::Painter, rect: egui:
         painter.circle_filled(
             c + egui::vec2(dx, dy) * r,
             r * rr,
-            Color32::from_rgba_unmultiplied(200, 110, 215, 70),
+            sky_tint(Color32::from_rgba_unmultiplied(200, 110, 215, 70)),
         );
     }
 
     // Clouds: dark puffs across the moon's lower half with a pink rim, and a
     // low bank along the bottom. They drift a little over time.
     let drift = (t * 0.07).sin() * r * 0.15;
-    let dark = Color32::from_rgba_unmultiplied(0x0b, 0x05, 0x12, 240);
-    let rim = Color32::from_rgba_unmultiplied(225, 110, 235, 70);
+    let dark = sky_tint(Color32::from_rgba_unmultiplied(0x0b, 0x05, 0x12, 240));
+    let rim = sky_tint(Color32::from_rgba_unmultiplied(225, 110, 235, 70));
     let puffs = [
         (-2.4, 0.55, 0.45),
         (-1.8, 0.45, 0.55),

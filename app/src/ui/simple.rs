@@ -376,16 +376,23 @@ impl RecorderApp {
 
     /// The animated GIF background if one is set, else the night sky.
     pub fn paint_background(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) {
+        // The colour picked in Settings → General (previewed live while the
+        // Settings window is open); automatic follows the background.
+        let hue = match &self.settings_dialog {
+            Some(dlg) => dlg.draft.ui_hue,
+            None => self.settings.ui_hue,
+        };
+        let hue_changed = theme::set_ui_hue(hue);
         let gif = self.simple.backdrop.paint(ctx, painter, rect);
         if !gif {
             theme::paint_night_sky(ctx, painter, rect);
         }
-        // Colours follow the background.
-        let want = match (gif, self.simple.backdrop.palette) {
-            (true, Some(p)) => p,
+        let want = match (hue, gif, self.simple.backdrop.palette) {
+            (Some(h), _, _) => theme::Palette::from_hue(h),
+            (None, true, Some(p)) => p,
             _ => theme::Palette::NIGHT,
         };
-        if theme::set_palette(want) {
+        if theme::set_palette(want) || hue_changed {
             self.applied_theme = None;
             ctx.request_repaint();
         }

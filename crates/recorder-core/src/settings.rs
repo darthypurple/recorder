@@ -234,6 +234,9 @@ pub struct Settings {
     pub hotkeys: Hotkeys,
     pub music: MusicSettings,
     pub theme: Theme,
+    /// App colour as a hue (0..1) from Settings → General; None = automatic
+    /// (colours follow the background).
+    pub ui_hue: Option<f32>,
     pub studio_mode: bool,
     /// Name of the last opened scene collection.
     pub last_collection: Option<String>,

@@ -1,14 +1,18 @@
 //! The egui application: OBS-like layout with preview, docks, dialogs.
 
+mod backdrop;
+mod clips;
 mod controls;
 mod devices;
 mod hotkeys;
 mod mixer;
 mod music;
+mod player;
 mod preview;
 mod properties;
 mod scenes;
 mod settings;
+mod simple;
 mod sources;
 mod status;
 mod theme;
@@ -110,6 +114,8 @@ pub struct RecorderApp {
     /// Messages from background helper threads (music commands, Spotify link).
     pub bg_tx: crossbeam_channel::Sender<(EventLevel, String)>,
     bg_rx: crossbeam_channel::Receiver<(EventLevel, String)>,
+    /// Minimal-screen state: current page, clips library, disk space.
+    simple: simple::SimpleState,
 }
 
 impl RecorderApp {
@@ -132,6 +138,7 @@ impl RecorderApp {
             engine.send(Command::StartReplayBuffer);
         }
         let (bg_tx, bg_rx) = crossbeam_channel::unbounded();
+        theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.theme);
         let _ = persistence::save_settings(&settings);
         let music_dock_provider = if matches!(
@@ -182,6 +189,7 @@ impl RecorderApp {
             no_frame_since: HashMap::new(),
             bg_tx,
             bg_rx,
+            simple: Default::default(),
             settings,
         }
     }
@@ -895,6 +903,17 @@ impl RecorderApp {
                 }
                 ui.checkbox(&mut self.show_stats, "Stats");
                 ui.checkbox(&mut self.show_music, "Music Panel");
+                ui.menu_button("Background", |ui| self.background_menu(ui));
+                ui.separator();
+                let mut adv = simple::advanced(&ctx);
+                if ui
+                    .checkbox(&mut adv, "Advanced Layout")
+                    .on_hover_text("Scenes, sources and the full audio mixer")
+                    .changed()
+                {
+                    simple::set_advanced(&ctx, adv);
+                    ui.close();
+                }
             });
             ui.menu_button("Tools", |ui| {
                 if ui.button("Music / Link Spotify…").clicked() {
@@ -959,21 +978,36 @@ impl eframe::App for RecorderApp {
         self.handle_hotkeys(&ctx);
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::bottom("status_bar")
-            .exact_size(26.0)
-            .show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("docks")
-            .resizable(true)
-            .default_size(250.0)
-            .size_range(150.0..=600.0)
-            .show(ui, |ui| self.docks(ui));
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::canvas_bg(&ctx))
-                    .inner_margin(6),
-            )
-            .show(ui, |ui| self.central(ui));
+        if !simple::advanced(&ctx) {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::canvas_bg(&ctx))
+                        .inner_margin(0),
+                )
+                .show(ui, |ui| self.simple_screen(ui));
+        } else {
+            egui::Panel::bottom("status_bar")
+                .exact_size(26.0)
+                .show(ui, |ui| self.status_bar(ui));
+            egui::Panel::bottom("docks")
+                .resizable(true)
+                .default_size(250.0)
+                .size_range(150.0..=600.0)
+                .show(ui, |ui| self.docks(ui));
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::canvas_bg(&ctx))
+                        .inner_margin(6),
+                )
+                .show(ui, |ui| {
+                    // Background goes down first so the preview covers the middle.
+                    let painter = ui.painter().clone();
+                    self.paint_background(&ctx, &painter, ui.max_rect());
+                    self.central(ui)
+                });
+        }
 
         self.properties_window(&ctx);
         self.settings_window(&ctx);

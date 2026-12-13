@@ -17,7 +17,7 @@ use sha2::Digest as _;
 
 use crate::art::ArtCache;
 use crate::util::{self, HttpReply};
-use crate::{CachedTrack, PlaybackCommand, SpotifyStatus, TrackInfo};
+use crate::{CachedTrack, PlaybackCommand, QueueItem, Repeat, SpotifyStatus, TrackInfo};
 
 /// Port of the one-shot local OAuth callback server.
 pub const SPOTIFY_CALLBACK_PORT: u16 = 8899;
@@ -34,6 +34,12 @@ const LINK_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Only poll while someone asked for Spotify data within this window.
 const LAZY_WINDOW: Duration = Duration::from_secs(10);
+/// How often the queue is re-read while the track stays the same.
+const QUEUE_INTERVAL: Duration = Duration::from_secs(8);
+/// Queue entries kept (Spotify pads short queues with repeats).
+const QUEUE_MAX: usize = 20;
+/// Covers fetched for this many upcoming entries.
+const QUEUE_ART: usize = 12;
 /// Cached track older than this is considered stale.
 const STALE_AFTER: Duration = Duration::from_secs(15);
 /// Refresh the access token this long before it expires.
@@ -174,6 +180,19 @@ struct CurrentlyPlaying {
     item: Option<Item>,
     #[serde(default)]
     currently_playing_type: Option<String>,
+    // Only in `/v1/me/player` replies:
+    #[serde(default)]
+    shuffle_state: Option<bool>,
+    #[serde(default)]
+    repeat_state: Option<String>,
+    #[serde(default)]
+    device: Option<Device>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Device {
+    #[serde(default)]
+    volume_percent: Option<u32>,
 }
 
 /// Pick the image closest to ~300 px wide.
@@ -182,6 +201,49 @@ fn best_image(images: &[Image]) -> Option<String> {
         .iter()
         .min_by_key(|i| (i.width.unwrap_or(300) as i64 - 300).abs())
         .map(|i| i.url.clone())
+}
+
+/// Artist line, album/show name and cover URL of a track or episode.
+fn item_details(item: &Item) -> (String, String, Option<String>) {
+    match (&item.album, &item.show) {
+        (Some(album), _) => (
+            item.artists.iter().map(|a| a.name.as_str()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", "),
+            album.name.clone(),
+            best_image(&album.images),
+        ),
+        (None, Some(show)) => (
+            show.publisher.clone(),
+            show.name.clone(),
+            best_image(&item.images).or_else(|| best_image(&show.images)),
+        ),
+        (None, None) => (String::new(), String::new(), best_image(&item.images)),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QueueReply {
+    #[serde(default)]
+    queue: Vec<Item>,
+}
+
+/// Parse a `/v1/me/player/queue` 200 body into the upcoming tracks.
+pub(crate) fn parse_queue(body: &str) -> anyhow::Result<Vec<QueueItem>> {
+    let q: QueueReply = serde_json::from_str(body)?;
+    Ok(q.queue
+        .iter()
+        .filter(|i| !i.name.is_empty())
+        .take(QUEUE_MAX)
+        .map(|i| {
+            let (artist, _, art_url) = item_details(i);
+            QueueItem {
+                title: i.name.clone(),
+                artist,
+                art_url,
+                art: None,
+                length: i.duration_ms.filter(|&d| d > 0).map(Duration::from_millis),
+            }
+        })
+        .collect())
 }
 
 /// Parse a `/v1/me/player/currently-playing` (or `/v1/me/player`) 200 body.
@@ -199,19 +261,12 @@ pub(crate) fn parse_currently_playing(body: &str) -> anyhow::Result<Option<Track
         }
         return Ok(None);
     };
-    let (artist, album, art_url) = match (&item.album, &item.show) {
-        (Some(album), _) => (
-            item.artists.iter().map(|a| a.name.as_str()).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", "),
-            album.name.clone(),
-            best_image(&album.images),
-        ),
-        (None, Some(show)) => (
-            show.publisher.clone(),
-            show.name.clone(),
-            best_image(&item.images).or_else(|| best_image(&show.images)),
-        ),
-        (None, None) => (String::new(), String::new(), best_image(&item.images)),
-    };
+    let (artist, album, art_url) = item_details(&item);
+    let repeat = cp.repeat_state.as_deref().map(|r| match r {
+        "track" => Repeat::One,
+        "context" => Repeat::All,
+        _ => Repeat::Off,
+    });
     Ok(Some(TrackInfo {
         title: item.name,
         artist,
@@ -222,6 +277,9 @@ pub(crate) fn parse_currently_playing(body: &str) -> anyhow::Result<Option<Track
         playing: cp.is_playing,
         position: Duration::from_millis(cp.progress_ms.unwrap_or(0)),
         length: item.duration_ms.filter(|&d| d > 0).map(Duration::from_millis),
+        shuffle: cp.shuffle_state,
+        repeat,
+        volume: cp.device.and_then(|d| d.volume_percent).map(|v| v.min(100) as f32 / 100.0),
     }))
 }
 
@@ -257,6 +315,9 @@ struct State {
     track: Option<CachedTrack>,
     last_requested: Option<Instant>,
     next_poll: Instant,
+    queue: Vec<QueueItem>,
+    /// Track title the queue was read for, and when.
+    queue_for: Option<(String, Instant)>,
 }
 
 struct Inner {
@@ -303,6 +364,8 @@ impl Spotify {
                 track: None,
                 last_requested: None,
                 next_poll: Instant::now(),
+                queue: Vec::new(),
+                queue_for: None,
             }),
             refresh_lock: Mutex::new(()),
             stop: AtomicBool::new(false),
@@ -342,6 +405,14 @@ impl Spotify {
         s.track = None;
         s.validate_pending = false;
         s.status = SpotifyStatus::NotLinked;
+    }
+
+    pub fn queue(&self) -> Vec<QueueItem> {
+        let s = self.inner.state.lock();
+        if s.refresh_token.is_empty() {
+            return Vec::new();
+        }
+        s.queue.clone()
     }
 
     pub fn now_playing(&self) -> Option<TrackInfo> {
@@ -409,9 +480,20 @@ impl Spotify {
             anyhow::bail!("Spotify is not linked");
         }
         let token = inner.access_token()?;
-        let (method, path) = match cmd {
-            PlaybackCommand::Next => ("POST", "/me/player/next"),
-            PlaybackCommand::Previous => ("POST", "/me/player/previous"),
+        let (method, path): (&str, String) = match cmd {
+            PlaybackCommand::Next => ("POST", "/me/player/next".into()),
+            PlaybackCommand::Previous => ("POST", "/me/player/previous".into()),
+            PlaybackCommand::SetShuffle(on) => ("PUT", format!("/me/player/shuffle?state={on}")),
+            PlaybackCommand::SetRepeat(r) => {
+                let state = match r {
+                    Repeat::Off => "off",
+                    Repeat::All => "context",
+                    Repeat::One => "track",
+                };
+                ("PUT", format!("/me/player/repeat?state={state}"))
+            }
+            PlaybackCommand::Seek(pos) => ("PUT", format!("/me/player/seek?position_ms={}", pos.as_millis())),
+            PlaybackCommand::SetVolume(pct) => ("PUT", format!("/me/player/volume?volume_percent={}", pct.min(100))),
             PlaybackCommand::PlayPause => {
                 let cached = inner
                     .state
@@ -434,7 +516,7 @@ impl Spotify {
                         }
                     }
                 };
-                ("PUT", if playing { "/me/player/pause" } else { "/me/player/play" })
+                ("PUT", if playing { "/me/player/pause" } else { "/me/player/play" }.into())
             }
         };
         let req = inner.agent.request(method, &format!("{API_BASE}{path}")).set("Authorization", &format!("Bearer {token}"));
@@ -563,7 +645,9 @@ impl Inner {
                 return Duration::from_secs(10);
             }
         };
-        let r = match self.api_get(&token, "/me/player/currently-playing?additional_types=episode") {
+        // `/me/player` is the currently-playing reply plus shuffle, repeat and
+        // device volume.
+        let r = match self.api_get(&token, "/me/player?additional_types=episode") {
             Ok(r) => r,
             Err(e) => {
                 log::debug!("Spotify poll: {e:#}");
@@ -614,7 +698,46 @@ impl Inner {
                 }
             }
         }
+        self.poll_queue(&token, generation);
         next
+    }
+
+    /// Re-reads the queue when the track changed or it is QUEUE_INTERVAL old.
+    fn poll_queue(&self, token: &str, generation: u64) {
+        let title = {
+            let s = self.state.lock();
+            let title = s.track.as_ref().map(|t| t.track.title.clone()).unwrap_or_default();
+            let fresh = s.queue_for.as_ref().is_some_and(|(t, at)| *t == title && at.elapsed() < QUEUE_INTERVAL);
+            if fresh {
+                return;
+            }
+            title
+        };
+        let mut queue = match self.api_get(token, "/me/player/queue") {
+            Ok(r) if r.status == 200 => parse_queue(&r.body).unwrap_or_else(|e| {
+                log::debug!("Spotify queue parse error: {e}");
+                Vec::new()
+            }),
+            Ok(r) => {
+                log::debug!("Spotify queue: {}", parse_error(r.status, &r.body));
+                Vec::new()
+            }
+            Err(e) => {
+                log::debug!("Spotify queue: {e:#}");
+                return;
+            }
+        };
+        // Covers for the first entries (cached, so cheap after the first time).
+        for item in queue.iter_mut().take(QUEUE_ART) {
+            if let Some(url) = &item.art_url {
+                item.art = self.art.get_url(url);
+            }
+        }
+        let mut s = self.state.lock();
+        if s.generation == generation {
+            s.queue = queue;
+            s.queue_for = Some((title, Instant::now()));
+        }
     }
 }
 
@@ -767,6 +890,25 @@ fn link_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_queue() {
+        let body = r#"{"currently_playing": {"name": "Now"}, "queue": [
+            {"name": "King For A Day", "duration_ms": 236000,
+             "artists": [{"name": "Pierce The Veil"}, {"name": "Kellin Quinn"}],
+             "album": {"name": "Collide", "images": [{"url": "https://i/640", "width": 640}, {"url": "https://i/300", "width": 300}]}},
+            {"name": "", "artists": []},
+            {"name": "Episode", "duration_ms": 60000, "show": {"name": "Show", "publisher": "Pub", "images": []}, "images": [{"url": "https://e", "width": 300}]}
+        ]}"#;
+        let q = parse_queue(body).unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].title, "King For A Day");
+        assert_eq!(q[0].artist, "Pierce The Veil, Kellin Quinn");
+        assert_eq!(q[0].art_url.as_deref(), Some("https://i/300"));
+        assert_eq!(q[0].length, Some(Duration::from_secs(236)));
+        assert_eq!(q[1].artist, "Pub");
+        assert_eq!(parse_queue(r#"{"queue": []}"#).unwrap().len(), 0);
+    }
 
     #[test]
     fn pkce_challenge_matches_reference() {

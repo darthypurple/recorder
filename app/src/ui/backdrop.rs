@@ -1,0 +1,327 @@
+//! Animated GIF background. The GIF the user picks is copied to
+//! `<config>/background.gif`; its frames are decoded with ffmpeg on a
+//! background thread and played behind the UI at full brightness, scaled to
+//! cover the window (View → Background → Dim the GIF adds a dark wash).
+//! Without one, the painted night sky is used.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crossbeam_channel::Receiver;
+use egui::{pos2, Color32, Rect, TextureHandle};
+
+use crate::persistence;
+
+/// Frames are upscaled to this long side for a sharp full-screen picture...
+const TARGET_SIDE: f32 = 1920.0;
+/// ...unless all frames together would need more memory than this.
+const MAX_BYTES: f32 = 400.0 * 1024.0 * 1024.0;
+
+const DIM: &str = "backdrop_dim";
+
+/// Whether the GIF is shown under a dark wash; remembered between runs.
+pub fn dimmed(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.get_persisted::<bool>(egui::Id::unique(DIM)).unwrap_or(false))
+}
+
+pub fn set_dimmed(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(DIM), on));
+}
+
+pub fn gif_path() -> PathBuf {
+    persistence::config_dir().join("background.gif")
+}
+
+struct Decoded {
+    hue: Option<f32>,
+    w: usize,
+    h: usize,
+    frame_time: f32,
+    frames: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+pub struct Backdrop {
+    frames: Vec<TextureHandle>,
+    size: egui::Vec2,
+    frame_time: f32,
+    loading: Option<Receiver<Result<Decoded, String>>>,
+    /// Colours built from the GIF's main hue.
+    pub palette: Option<super::theme::Palette>,
+    /// Set once a load was attempted, so a missing or bad file isn't retried
+    /// every frame.
+    tried: bool,
+    pub error: Option<String>,
+}
+
+impl Backdrop {
+    /// Forget the current GIF and load `background.gif` again on next paint.
+    pub fn reload(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn active(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    /// Paints the GIF over `rect`. Returns false when there is none (yet), so
+    /// the caller can paint the night sky instead.
+    pub fn paint(&mut self, ctx: &egui::Context, painter: &egui::Painter, rect: Rect) -> bool {
+        if !self.tried {
+            self.tried = true;
+            let path = gif_path();
+            if path.exists() {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let ctx2 = ctx.clone();
+                std::thread::Builder::new()
+                    .name("backdrop-gif".into())
+                    .spawn(move || {
+                        let _ = tx.send(decode(&path));
+                        ctx2.request_repaint();
+                    })
+                    .ok();
+                self.loading = Some(rx);
+            }
+        }
+        if let Some(rx) = &self.loading {
+            if let Ok(res) = rx.try_recv() {
+                self.loading = None;
+                match res {
+                    Ok(d) => {
+                        self.palette = d.hue.map(super::theme::Palette::from_hue);
+                        self.size = egui::vec2(d.w as f32, d.h as f32);
+                        self.frame_time = d.frame_time;
+                        self.frames = d
+                            .frames
+                            .iter()
+                            .enumerate()
+                            .map(|(i, px)| {
+                                ctx.load_texture(
+                                    format!("backdrop-{i}"),
+                                    egui::ColorImage::from_rgba_unmultiplied([d.w, d.h], px),
+                                    egui::TextureOptions::LINEAR,
+                                )
+                            })
+                            .collect();
+                    }
+                    Err(e) => {
+                        log::warn!("background GIF: {e}");
+                        self.error = Some(e);
+                    }
+                }
+            }
+        }
+        if self.frames.is_empty() {
+            return false;
+        }
+
+        let t = ctx.input(|i| i.time) as f32;
+        let idx = (t / self.frame_time) as usize % self.frames.len();
+        // Cover: scale to fill, crop the overflow evenly.
+        let img = self.size.x / self.size.y;
+        let view = rect.width() / rect.height().max(1.0);
+        let uv = if view > img {
+            let h = img / view;
+            Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+        } else {
+            let w = view / img;
+            Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+        };
+        painter.image(self.frames[idx].id(), rect, uv, Color32::WHITE);
+        if dimmed(ctx) {
+            painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 4, 20, 150));
+        }
+        ctx.request_repaint_after(Duration::from_secs_f32(self.frame_time));
+        true
+    }
+}
+
+/// Copies `src` to the config folder as the background GIF.
+pub fn install(src: &Path) -> std::io::Result<()> {
+    let dst = gif_path();
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+fn ffmpeg() -> std::process::Command {
+    let bin = std::env::var_os("RECORDER_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Size and frame rate from ffmpeg's log line
+/// "Stream #0:0: Video: gif, bgra, 500x280, 33.33 fps, ...".
+fn parse_stream(log: &str) -> Option<(u32, u32, f32)> {
+    let line = log.lines().find(|l| l.contains("Video:"))?;
+    let mut size = None;
+    let mut fps = None;
+    for part in line.split(',').map(str::trim) {
+        let first = part.split_whitespace().next().unwrap_or("");
+        if size.is_none() {
+            if let Some((w, h)) = first.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                    size = Some((w, h));
+                }
+            }
+        }
+        if part.ends_with(" fps") {
+            fps = first.parse::<f32>().ok();
+        }
+    }
+    let (w, h) = size?;
+    Some((w, h, fps.filter(|f| *f > 0.0).unwrap_or(25.0)))
+}
+
+fn decode(path: &Path) -> Result<Decoded, String> {
+    let probe = ffmpeg()
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    let (sw, sh, fps) = parse_stream(&String::from_utf8_lossy(&probe.stderr))
+        .ok_or("ffmpeg could not read the GIF")?;
+    let frames_n = count_frames(path).unwrap_or(100).max(1) as f32;
+    let (w, h) = target_size(sw, sh, frames_n);
+    let out = ffmpeg()
+        .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-vf", &upscale_filter(sw, w, h), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+    let len = w * h * 4;
+    let frames: Vec<Vec<u8>> = out.stdout.chunks_exact(len).map(<[u8]>::to_vec).collect();
+    if frames.is_empty() {
+        return Err("the GIF has no frames".into());
+    }
+    let hue = main_hue(&frames[0]);
+    Ok(Decoded { hue, w, h, frame_time: 1.0 / fps, frames })
+}
+
+/// The most common clearly-coloured hue (0..1) in an RGBA frame, weighting
+/// each sampled pixel by how colourful and bright it is. None for grey images.
+fn main_hue(rgba: &[u8]) -> Option<f32> {
+    const BINS: usize = 36;
+    let mut weight = [0f32; BINS];
+    let mut sum_sin = [0f32; BINS];
+    let mut sum_cos = [0f32; BINS];
+    for px in rgba.chunks_exact(4).step_by(13) {
+        let c = Color32::from_rgb(px[0], px[1], px[2]);
+        let hsva = egui::ecolor::HsvaGamma::from(c);
+        let w = hsva.s * hsva.v;
+        if hsva.s < 0.2 || hsva.v < 0.15 {
+            continue;
+        }
+        let b = ((hsva.h * BINS as f32) as usize).min(BINS - 1);
+        let a = hsva.h * std::f32::consts::TAU;
+        weight[b] += w;
+        sum_sin[b] += a.sin() * w;
+        sum_cos[b] += a.cos() * w;
+    }
+    // Pick the strongest bin together with its neighbours, then average the
+    // hue angle inside it.
+    let score = |i: usize| weight[(i + BINS - 1) % BINS] + weight[i] + weight[(i + 1) % BINS];
+    let best = (0..BINS).max_by(|a, b| score(*a).total_cmp(&score(*b)))?;
+    if score(best) <= 0.0 {
+        return None;
+    }
+    let ids = [(best + BINS - 1) % BINS, best, (best + 1) % BINS];
+    let (s, c) = ids.iter().fold((0.0, 0.0), |(s, c), i| (s + sum_sin[*i], c + sum_cos[*i]));
+    Some((s.atan2(c) / std::f32::consts::TAU).rem_euclid(1.0))
+}
+
+/// Output size: the long side at TARGET_SIDE (never smaller than the GIF),
+/// shrunk if every frame at that size would not fit in MAX_BYTES.
+fn target_size(sw: u32, sh: u32, frames: f32) -> (usize, usize) {
+    let (sw, sh) = (sw.max(1) as f32, sh.max(1) as f32);
+    let mut scale = (TARGET_SIDE / sw.max(sh)).max(1.0);
+    let bytes = |s: f32| sw * s * sh * s * 4.0 * frames;
+    if bytes(scale) > MAX_BYTES {
+        scale = (MAX_BYTES / bytes(1.0)).sqrt().max(0.25);
+    }
+    let even = |v: f32| ((v as usize) / 2 * 2).max(2);
+    (even(sw * scale), even(sh * scale))
+}
+
+/// GIFs are small and dithered: smooth the dither, upscale with xBR (keeps
+/// cartoon edges crisp), then lanczos to the exact size and a light sharpen.
+fn upscale_filter(src_w: u32, w: usize, h: usize) -> String {
+    let factor = w as f32 / src_w.max(1) as f32;
+    let xbr = if factor >= 3.0 {
+        "xbr=4,"
+    } else if factor >= 1.5 {
+        "xbr=2,"
+    } else {
+        ""
+    };
+    if factor > 1.05 {
+        format!("format=rgb24,hqdn3d=8:6:8:6,{xbr}scale={w}:{h}:flags=lanczos,unsharp=5:5:0.5")
+    } else {
+        format!("scale={w}:{h}:flags=lanczos")
+    }
+}
+
+fn count_frames(path: &Path) -> Option<u32> {
+    // ffprobe sits next to ffmpeg; fall back to a guess if it is missing.
+    let mut cmd = std::process::Command::new("ffprobe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{main_hue, parse_stream, target_size, upscale_filter};
+
+    #[test]
+    fn finds_the_main_hue() {
+        // Mostly sky blue with some white and a little red.
+        let mut px = Vec::new();
+        for i in 0..1000 {
+            let c: [u8; 4] = match i % 10 {
+                0 => [255, 255, 255, 255],
+                1 => [220, 30, 30, 255],
+                _ => [60, 190, 240, 255],
+            };
+            px.extend_from_slice(&c);
+        }
+        // Same (gamma) colour space the palette is built in.
+        let want = egui::ecolor::HsvaGamma::from(egui::Color32::from_rgb(60, 190, 240)).h;
+        let h = main_hue(&px).unwrap();
+        assert!((h - want).abs() < 0.01, "hue {h} vs {want}");
+        assert_eq!(main_hue(&[128, 128, 128, 255].repeat(100)), None);
+    }
+
+    #[test]
+    fn upscales_small_gifs_within_budget() {
+        assert_eq!(target_size(500, 281, 14.0), (1920, 1078));
+        let (w, h) = target_size(500, 280, 78.0);
+        assert!(w < 1920 && w * h * 4 * 78 <= 400 * 1024 * 1024);
+        assert_eq!(target_size(3000, 2000, 10.0), (3000, 2000));
+        assert!(upscale_filter(500, 1920, 1078).contains("xbr=4"));
+        assert_eq!(upscale_filter(1920, 1920, 1080), "scale=1920:1080:flags=lanczos");
+    }
+
+    #[test]
+    fn reads_gif_stream_line() {
+        let log = "Input #0, gif, from 'a.gif':\n  Duration: 00:00:02.34, start: 0.000000, bitrate: 9358 kb/s\n  Stream #0:0: Video: gif, bgra, 500x280, 33.33 fps, 33.33 tbr, 100 tbn";
+        assert_eq!(parse_stream(log), Some((500, 280, 33.33)));
+    }
+}

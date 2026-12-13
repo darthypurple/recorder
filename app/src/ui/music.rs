@@ -47,7 +47,7 @@ impl RecorderApp {
         self.show_music = open;
     }
 
-    fn art_texture(
+    pub(super) fn art_texture(
         &mut self,
         ctx: &egui::Context,
         key: &str,

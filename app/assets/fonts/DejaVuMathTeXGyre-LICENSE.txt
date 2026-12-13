@@ -1,0 +1,13 @@
+DejaVu Math TeX Gyre (from DejaVu Fonts 2.37)
+
+Used for the double-struck "Hug UI" wordmark so it renders the same on every
+platform.
+
+Copyright (C) 2014-2016 B. Jackowski, P. Strzelczyk and P. Pianowski
+(GUST e-foundry), based on DejaVu Sans.
+
+Distributed under the GUST Font License, which is the LaTeX Project Public
+License (LPPL) version 1.3c with the additional request that changed
+versions be renamed. The font is included here unmodified.
+
+License text: https://www.gust.org.pl/projects/e-foundry/licenses

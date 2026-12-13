@@ -1,8 +1,9 @@
 //! Movable, resizable boxes ("bubbles") on the Record page.
 //!
 //! Each box's rectangle is stored as fractions of the page, so the layout
-//! follows the window when it is resized. "Edit layout" turns on drag-to-move
-//! and a corner grip to resize; the result is remembered between runs.
+//! follows the window when it is resized. "Edit layout" turns on moving
+//! (drag a box) and resizing (drag a corner or edge); the result is
+//! remembered between runs.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +35,18 @@ impl Bubble {
         Bubble::Logo,
     ];
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Bubble::Logo => "Logo",
+            Bubble::Preview => "Preview",
+            Bubble::Devices => "Devices",
+            Bubble::Record => "Record",
+            Bubble::Volume => "Recording volume",
+            Bubble::Replay => "Instant Replay",
+            Bubble::Sources => "Audio Sources",
+        }
+    }
+
     /// Whether the box gets a glass background (the record button floats).
     pub fn framed(self) -> bool {
         self != Bubble::Record
@@ -59,7 +72,7 @@ impl Bubble {
 
         // Centre column: preview as big as fits above devices + record.
         const DEVICES_H: f32 = 180.0;
-        const RECORD_H: f32 = 112.0;
+        const RECORD_H: f32 = 90.0;
         let room = page.bottom() - top - 12.0 - DEVICES_H - 10.0 - RECORD_H - 8.0;
         let w = (main.width() - 80.0).clamp(320.0, 860.0).min(((room - 16.0) * 16.0 / 9.0).max(320.0)) + 16.0;
         let preview = Rect::from_min_size(pos2(cx - w / 2.0, top), vec2(w, (w - 16.0) * 9.0 / 16.0 + 16.0));
@@ -69,7 +82,7 @@ impl Bubble {
             Bubble::Logo => centred(page.top() + 6.0, 190.0, 56.0),
             Bubble::Preview => preview,
             Bubble::Devices => devices,
-            Bubble::Record => centred(devices.bottom() + 6.0, 280.0, RECORD_H),
+            Bubble::Record => centred(devices.bottom() + 10.0, 280.0, RECORD_H),
             Bubble::Volume => volume,
             Bubble::Replay => replay,
             Bubble::Sources => col(replay.bottom() + 12.0, sources_h),
@@ -81,7 +94,7 @@ impl Bubble {
             Bubble::Logo => vec2(110.0, 44.0),
             Bubble::Preview => vec2(240.0, 150.0),
             Bubble::Devices => vec2(220.0, 120.0),
-            Bubble::Record => vec2(220.0, 112.0),
+            Bubble::Record => vec2(220.0, 80.0),
             Bubble::Volume => vec2(200.0, 140.0),
             Bubble::Replay => vec2(240.0, 120.0),
             Bubble::Sources => vec2(240.0, 120.0),
@@ -152,20 +165,6 @@ fn fit(r: Rect, min: Vec2, page: Rect) -> Rect {
 
 fn edit_id(b: Bubble) -> Id {
     Id::unique("bubble_edit").with(b)
-}
-
-/// Height of the grab bar along the top of a box, which moves it. It lies
-/// over the box's title row (nothing clickable there); the Record box,
-/// which has no title, starts its contents below it.
-pub const GRAB_BAR: f32 = 20.0;
-
-/// The strip that moves the box: the top bar between the corner handles,
-/// or the whole box for the logo, which has nothing to click.
-fn move_rect(rect: Rect, b: Bubble) -> Rect {
-    if b == Bubble::Logo {
-        return rect.shrink(8.0);
-    }
-    Rect::from_min_max(pos2(rect.left() + 16.0, rect.top() + 5.0), pos2(rect.right() - 16.0, rect.top() + 5.0 + GRAB_BAR))
 }
 
 /// Which sides of a box a resize handle moves.
@@ -263,13 +262,13 @@ fn resize(r: Rect, s: Sides, delta: Vec2, min: Vec2, b: Bubble) -> Rect {
     n
 }
 
-/// After the contents: resize handles on every corner and edge, the hover
-/// outline, and applying any move or resize. Returns true when the layout
-/// changed.
-pub fn finish(ui: &mut egui::Ui, page: Rect, layout: &mut Layout, b: Bubble) -> bool {
+/// Edit-layout handles for one box, drawn over its (disabled) contents: drag
+/// anywhere to move it, drag a corner or edge to resize. Returns true when
+/// the layout changed.
+pub fn edit_handles(ui: &mut egui::Ui, page: Rect, layout: &mut Layout, b: Bubble) -> bool {
     let rect = layout.rect(b, page);
     let mut new = rect;
-    let body = ui.interact(move_rect(rect, b), edit_id(b).with("move"), Sense::drag());
+    let body = ui.interact(rect, edit_id(b).with("move"), Sense::drag());
     if body.dragged() {
         new = new.translate(body.drag_delta());
     }
@@ -293,20 +292,19 @@ pub fn finish(ui: &mut egui::Ui, page: Rect, layout: &mut Layout, b: Bubble) -> 
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
 
-    // Outline and corner marks only while the pointer is on the box.
+    // Outline, name tag and corner marks on every box while editing.
     let busy = body.dragged() || resizing;
-    if ui.rect_contains_pointer(rect.expand(2.0)) || busy {
+    {
         let p = ui.painter();
         let accent = theme::accent().gamma_multiply(1.5);
-        let strong = busy || on_handle.is_some();
-        let color = if strong { accent } else { Color32::from_white_alpha(150) };
+        let strong = busy || on_handle.is_some() || body.hovered();
+        p.rect_filled(rect, 12, Color32::from_black_alpha(if strong { 70 } else { 40 }));
+        let color = if strong { accent } else { Color32::from_white_alpha(170) };
         p.rect_stroke(rect, 12, Stroke::new(if strong { 2.5 } else { 1.5 }, color), egui::StrokeKind::Inside);
-        // Grab bar: a short pill centred on the top edge.
-        if b != Bubble::Logo {
-            let grab = body.hovered() || body.dragged();
-            let pill = Rect::from_center_size(pos2(rect.center().x, rect.top() + 5.0 + GRAB_BAR / 2.0), vec2(44.0, 5.0));
-            p.rect_filled(pill, 3, if grab { accent } else { Color32::from_white_alpha(200) });
-        }
+        let tag = p.layout_no_wrap(b.label().into(), egui::FontId::proportional(12.0), Color32::WHITE);
+        let tag_rect = Rect::from_min_size(rect.min + vec2(10.0, 10.0), tag.size() + vec2(12.0, 6.0));
+        p.rect_filled(tag_rect, 5, theme::deep_alpha(230));
+        p.galley(tag_rect.min + vec2(6.0, 3.0), tag, Color32::WHITE);
         // Little L-shaped marks in each corner show where to grab.
         let mark = Stroke::new(3.0, if strong { accent } else { Color32::from_white_alpha(220) });
         let (l, r, t, bt) = (rect.left() + 3.0, rect.right() - 3.0, rect.top() + 3.0, rect.bottom() - 3.0);

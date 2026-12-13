@@ -1,0 +1,10 @@
+[package]
+name = "recorder-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+recorder-core.workspace = true
+anyhow.workspace = true
+log.workspace = true

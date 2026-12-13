@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/darthypurple/recorder"
+
+[workspace.dependencies]
+recorder-core = { path = "crates/recorder-core" }
+recorder-capture = { path = "crates/recorder-capture" }
+recorder-audio = { path = "crates/recorder-audio" }
+recorder-compositor = { path = "crates/recorder-compositor" }
+recorder-output = { path = "crates/recorder-output" }
+recorder-music = { path = "crates/recorder-music" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"

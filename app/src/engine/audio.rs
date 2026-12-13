@@ -51,12 +51,19 @@ pub fn run(shared: Arc<Shared>) {
             frames = rate as u64 / 100;
         }
         let pts = pts_start + Duration::from_secs_f64(produced as f64 / rate as f64);
-        let buf = shared.mixer.lock().mix(frames as usize, pts);
+        // Per-source buffers are only needed while an output records separate tracks.
+        let want_tracks = shared.outputs.lock().wants_tracks();
+        let (master, tracks) = if want_tracks {
+            let out = shared.mixer.lock().mix_tracks(frames as usize, pts);
+            (out.master, out.tracks)
+        } else {
+            (shared.mixer.lock().mix(frames as usize, pts), Vec::new())
+        };
         produced += frames;
         {
             let outputs = shared.outputs.lock();
             if !outputs.is_empty() {
-                outputs.push_audio(&buf);
+                outputs.push_audio(&master, &tracks);
             }
         }
 

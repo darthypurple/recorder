@@ -16,6 +16,8 @@ pub struct Devices {
     pub inputs: Vec<DeviceInfo>,
     pub outputs: Vec<DeviceInfo>,
     pub players: Vec<DeviceInfo>,
+    /// Applications currently producing audio (per-app capture).
+    pub applications: Vec<DeviceInfo>,
     /// None until probed.
     pub encoders: Option<Vec<(VideoEncoder, bool)>>,
     pub loaded: bool,
@@ -61,6 +63,7 @@ impl DeviceCache {
                 let inputs = recorder_audio::list_input_devices();
                 let outputs = recorder_audio::list_output_devices();
                 let players = music.mpris_players();
+                let applications = recorder_audio::list_applications();
                 {
                     let mut d = data.lock();
                     d.displays = displays;
@@ -69,6 +72,7 @@ impl DeviceCache {
                     d.inputs = inputs;
                     d.outputs = outputs;
                     d.players = players;
+                    d.applications = applications;
                     d.loaded = true;
                 }
                 if need_encoders {

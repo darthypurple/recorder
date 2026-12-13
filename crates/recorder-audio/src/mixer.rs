@@ -127,6 +127,15 @@ impl Monitor {
     }
 }
 
+/// Result of [`Mixer::mix_tracks`].
+#[derive(Clone, Debug)]
+pub struct MixOutput {
+    /// Identical to what [`Mixer::mix`] returns.
+    pub master: AudioBuffer,
+    /// Post-fader signal of every source, in the order the sources were added.
+    pub tracks: Vec<(SourceId, AudioBuffer)>,
+}
+
 /// Mixes all audio sources into the master bus. Owned by the engine's audio
 /// thread (it is `Send`, not `Sync`).
 pub struct Mixer {
@@ -207,6 +216,25 @@ impl Mixer {
 
     /// Pull `frames` sample-frames from every source, mix, return the master bus.
     pub fn mix(&mut self, frames: usize, pts: Duration) -> AudioBuffer {
+        self.mix_inner(frames, pts, None)
+    }
+
+    /// Like [`Mixer::mix`], plus each source's post-fader signal (gain, balance
+    /// and mute applied; muted => silence), one entry per added source in add
+    /// order. Tracks are meant for later editing, so they only pass through the
+    /// soft limiter (transparent below −1 dBFS), not the master bus.
+    pub fn mix_tracks(&mut self, frames: usize, pts: Duration) -> MixOutput {
+        let mut tracks = Vec::with_capacity(self.channels.len());
+        let master = self.mix_inner(frames, pts, Some(&mut tracks));
+        MixOutput { master, tracks }
+    }
+
+    fn mix_inner(
+        &mut self,
+        frames: usize,
+        pts: Duration,
+        mut tracks: Option<&mut Vec<(SourceId, AudioBuffer)>>,
+    ) -> AudioBuffer {
         let ch = self.fmt.channels as usize;
         let rate = self.fmt.sample_rate;
         let n = frames * ch;
@@ -256,6 +284,10 @@ impl Mixer {
 
             apply_fader(&mut c.block, ch, &c.settings);
             c.meter.update(&c.block, ch, rate);
+            if let Some(t) = tracks.as_deref_mut() {
+                let samples = c.block.iter().map(|s| soft_clip(*s)).collect();
+                t.push((c.id, AudioBuffer { format: self.fmt, samples, pts }));
+            }
             for (m, s) in master.iter_mut().zip(&c.block) {
                 *m += *s;
             }
@@ -462,6 +494,89 @@ mod tests {
         }
         let db = crate::linear_to_db(m.levels()[0].1.peak[0]);
         assert!((db - (crate::linear_to_db(0.9) - 10.0)).abs() < 0.5, "{db}");
+    }
+
+    #[test]
+    fn tracks_sum_to_master_and_keep_order() {
+        let mut m = Mixer::new(FMT);
+        let ids: Vec<SourceId> = (0..3).map(|_| SourceId::new()).collect();
+        let mut queues = Vec::new();
+        for id in &ids {
+            let (s, q) = source(FMT);
+            m.add_source(*id, s);
+            queues.push(q);
+        }
+        let mut c1 = MixerChannel::new(ids[1]);
+        c1.volume_db = -6.0206;
+        c1.balance = 0.5;
+        m.set_channel(&c1);
+        for (i, q) in queues.iter().enumerate() {
+            q.lock().unwrap().extend((0..960).map(|k| 0.05 * (i + 1) as f32 * if k % 3 == 0 { -1.0 } else { 1.0 }));
+        }
+        let out = m.mix_tracks(480, Duration::from_millis(20));
+        assert_eq!(out.master.pts, Duration::from_millis(20));
+        assert_eq!(out.tracks.iter().map(|t| t.0).collect::<Vec<_>>(), ids);
+        for (_, t) in &out.tracks {
+            assert_eq!(t.samples.len(), 960);
+            assert_eq!(t.format, FMT);
+            assert_eq!(t.pts, Duration::from_millis(20));
+        }
+        for i in 0..960 {
+            let sum: f32 = out.tracks.iter().map(|t| t.1.samples[i]).sum();
+            assert!(approx(sum, out.master.samples[i]), "{i}: {sum} vs {}", out.master.samples[i]);
+        }
+        // Track 1 carries its fader (gain + balance), track 0 is untouched.
+        let (l, r) = pan_gains(0.5);
+        assert!(approx(out.tracks[1].1.samples[1], 0.1 * 0.5 * r));
+        assert!(approx(out.tracks[1].1.samples[2], 0.1 * 0.5 * l));
+        assert!(approx(out.tracks[0].1.samples[1], 0.05));
+    }
+
+    #[test]
+    fn mix_equals_mix_tracks_master() {
+        let mk = || {
+            let mut m = Mixer::new(FMT);
+            let mut qs = Vec::new();
+            for _ in 0..2 {
+                let (s, q) = source(FMT);
+                q.lock().unwrap().extend(std::iter::repeat_n(0.7, 960));
+                m.add_source(SourceId::new(), s);
+                qs.push(q);
+            }
+            (m, qs)
+        };
+        let (mut a, _qa) = mk();
+        let (mut b, _qb) = mk();
+        let ma = a.mix(480, Duration::ZERO);
+        let mb = b.mix_tracks(480, Duration::ZERO);
+        assert_eq!(ma.samples, mb.master.samples);
+        assert_eq!(a.master_levels().peak, b.master_levels().peak);
+        assert_eq!(a.levels()[0].1.peak, b.levels()[0].1.peak);
+    }
+
+    #[test]
+    fn muted_track_is_silent_and_removal_drops_track() {
+        let mut m = Mixer::new(FMT);
+        let (a, qa) = source(FMT);
+        let (b, qb) = source(FMT);
+        let (ia, ib) = (SourceId::new(), SourceId::new());
+        m.add_source(ia, a);
+        m.add_source(ib, b);
+        let mut ca = MixerChannel::new(ia);
+        ca.muted = true;
+        m.set_channel(&ca);
+        qa.lock().unwrap().extend(std::iter::repeat_n(0.5, 96));
+        qb.lock().unwrap().extend(std::iter::repeat_n(0.25, 96));
+        let out = m.mix_tracks(48, Duration::ZERO);
+        assert_eq!(out.tracks.len(), 2);
+        assert!(out.tracks[0].1.samples.iter().all(|s| *s == 0.0));
+        assert!(out.tracks[1].1.samples.iter().all(|s| approx(*s, 0.25)));
+        m.remove_source(ia);
+        let out = m.mix_tracks(48, Duration::ZERO);
+        assert_eq!(out.tracks.len(), 1);
+        assert_eq!(out.tracks[0].0, ib);
+        let mut m = Mixer::new(FMT);
+        assert!(m.mix_tracks(10, Duration::ZERO).tracks.is_empty());
     }
 
     #[test]

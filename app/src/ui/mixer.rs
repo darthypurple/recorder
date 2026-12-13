@@ -1,5 +1,6 @@
 //! Audio mixer dock: meters with peak hold, volume, mute, monitoring, balance.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use egui::{vec2, Color32, Rect, RichText, Sense, Stroke};
@@ -43,8 +44,31 @@ impl RecorderApp {
         out
     }
 
+    /// Which recording track (1-based; track 1 is the full mix) each audio
+    /// source goes to: the running recording's layout, otherwise the layout
+    /// the next recording will use. `None` when separate tracks are off.
+    pub fn audio_track_numbers(&self) -> Option<HashMap<SourceId, usize>> {
+        let layout: Vec<SourceId> = if self.status.recording.is_some() {
+            if self.status.recording_tracks.is_empty() {
+                return None;
+            }
+            self.status.recording_tracks.clone()
+        } else {
+            let layout = crate::engine::audio_track_layout(&self.settings, &self.collection, |id| {
+                self.status.levels.contains_key(&id) || self.status.source_pending.contains(&id)
+            });
+            if layout.is_empty() {
+                return None;
+            }
+            layout.into_iter().map(|(id, _)| id).collect()
+        };
+        Some(layout.into_iter().enumerate().map(|(i, id)| (id, i + 2)).collect())
+    }
+
     pub fn mixer_dock(&mut self, ui: &mut egui::Ui) {
         let channels = self.collection.mixer.clone();
+        let tracks = self.audio_track_numbers();
+        let recording = self.status.recording.is_some();
         let mut remove_global: Option<SourceId> = None;
         let mut props: Option<SourceId> = None;
         egui::ScrollArea::vertical()
@@ -55,6 +79,9 @@ impl RecorderApp {
                 let hold = self.update_peak_hold(None, &master);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Master").strong());
+                    if tracks.is_some() {
+                        track_label(ui, "Track 1", "The full mix is recorded to track 1");
+                    }
                     let db = lin_to_db(master.peak[0].max(master.peak[1]));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(fmt_db(db)).monospace().weak());
@@ -66,7 +93,7 @@ impl RecorderApp {
                 if channels.is_empty() {
                     ui.label(
                         RichText::new(
-                            "No audio sources. Add an Audio Input/Output Capture or Media Source.",
+                            "No audio sources. Add an Audio Input/Output, Application Audio or Media Source.",
                         )
                         .weak(),
                     );
@@ -102,6 +129,24 @@ impl RecorderApp {
                             name = name.weak();
                         }
                         ui.label(name);
+                        if let Some(tracks) = &tracks {
+                            match tracks.get(&src.id) {
+                                Some(n) => track_label(
+                                    ui,
+                                    &format!("Track {n}"),
+                                    &format!(
+                                        "Recorded to its own audio track {n} (track 1 is the full mix)"
+                                    ),
+                                ),
+                                None if recording => track_label(
+                                    ui,
+                                    "Mix only",
+                                    "Added after the recording started: it is in the mix (track 1) \
+                                     and gets its own track from the next recording",
+                                ),
+                                None => {}
+                            }
+                        }
                         if let super::sources::SourceHealth::Error(e) = health {
                             ui.label(RichText::new("⛔").color(theme::DANGER))
                                 .on_hover_text(e);
@@ -196,6 +241,12 @@ impl RecorderApp {
             self.open_properties(id, false);
         }
     }
+}
+
+/// Small weak "Track N" tag next to a strip name.
+fn track_label(ui: &mut egui::Ui, text: &str, hover: &str) {
+    ui.label(RichText::new(text).small().weak())
+        .on_hover_text(hover);
 }
 
 pub fn fmt_db(db: f32) -> String {

@@ -18,6 +18,7 @@ fn config(target: OutputTarget, container: Container) -> OutputConfig {
         encoder: EncoderSettings { preset: "ultrafast".into(), ..Default::default() },
         video: VideoSettings { base_width: W, base_height: H, output_width: W, output_height: H, fps: FPS },
         audio: AudioFormat::default(),
+        audio_tracks: Vec::new(),
     }
 }
 
@@ -152,5 +153,161 @@ fn replay_buffer_saves_last_seconds() {
     let mkv = dir.path().join("replay.mkv");
     rb.save(&mkv).unwrap();
     check_media(&mkv, 5.0, 1.6);
+    rb.stop().unwrap();
+}
+
+/// Per audio stream: (title, handler_name, seconds of audio by counting AAC packets).
+fn audio_tracks(path: &Path) -> Vec<(String, String, f64)> {
+    let out = ffprobe(
+        path,
+        &[
+            "-count_packets",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index,sample_rate,nb_read_packets:stream_tags=title,handler_name",
+            "-of",
+            "json",
+        ],
+    );
+    // Minimal JSON digging without a JSON dependency: one object per stream.
+    let mut res = Vec::new();
+    for chunk in out.split("\"index\"").skip(1) {
+        let field = |k: &str| -> String {
+            chunk
+                .split(&format!("\"{k}\": "))
+                .nth(1)
+                .map(|r| r.trim_start_matches('"').split(['"', ',', '\n']).next().unwrap_or("").to_string())
+                .unwrap_or_default()
+        };
+        let rate: f64 = field("sample_rate").parse().unwrap_or(48_000.0);
+        let packets: f64 = field("nb_read_packets").parse().unwrap_or(0.0);
+        res.push((field("title"), field("handler_name"), packets * 1024.0 / rate));
+    }
+    res
+}
+
+/// A different tone per track so a mix-up would be audible in manual checks.
+fn tone(start: usize, freq: f32) -> AudioBuffer {
+    let mut b = sine(start);
+    let rate = b.format.sample_rate as f32;
+    for (i, f) in b.samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let v = ((start + i) as f32 / rate * freq * std::f32::consts::TAU).sin() * 0.2;
+        *f = [v, v];
+    }
+    b
+}
+
+fn record_tracks(container: Container, ext: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("tracks.{ext}"));
+    let mut cfg = config(OutputTarget::File(path.clone()), container);
+    cfg.audio_tracks = vec!["Mix".into(), "Mic".into(), "Spotify".into()];
+    let out = Output::start(cfg).unwrap();
+    let mut chunk = 0usize;
+    feed(
+        2.0,
+        |f| out.push_video(f),
+        |a| {
+            out.push_audio(a);
+            out.push_audio_track(1, &tone(chunk * 480, 300.0));
+            out.push_audio_track(2, &tone(chunk * 480, 600.0));
+            out.push_audio_track(3, a); // out of range: ignored
+            chunk += 1;
+        },
+    );
+    let stats = out.stats();
+    assert!(stats.error.is_none(), "{:?}", stats.error);
+    out.stop().unwrap();
+    check_media(&path, 2.0, 0.2);
+    let tracks = audio_tracks(&path);
+    eprintln!("{ext} tracks: {tracks:?}");
+    assert_eq!(tracks.len(), 3, "{tracks:?}");
+    for ((title, handler, secs), want) in tracks.iter().zip(["Mix", "Mic", "Spotify"]) {
+        if container == Container::Mkv {
+            assert_eq!(title, want);
+        } else {
+            assert!(title == want || handler == want, "{title:?}/{handler:?} != {want}");
+            assert_eq!(handler, want);
+        }
+        assert!((secs - 2.0).abs() < 0.2, "track {want}: {secs}s");
+    }
+    let disp = ffprobe(&path, &["-select_streams", "a", "-show_entries", "stream_disposition=default", "-of", "csv=p=0"]);
+    assert_eq!(disp.lines().collect::<Vec<_>>(), ["1", "0", "0"], "dispositions");
+}
+
+#[test]
+fn records_three_named_tracks_mkv() {
+    record_tracks(Container::Mkv, "mkv");
+}
+
+#[test]
+fn records_three_named_tracks_mp4() {
+    record_tracks(Container::Mp4, "mp4");
+}
+
+#[test]
+fn unfed_track_is_padded_with_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pad.mkv");
+    let mut cfg = config(OutputTarget::File(path.clone()), Container::Mkv);
+    cfg.audio_tracks = vec!["Mix".into(), "Idle".into()];
+    let out = Output::start(cfg).unwrap();
+    feed(2.0, |f| out.push_video(f), |a| out.push_audio(a));
+    assert!(out.stats().error.is_none(), "{:?}", out.stats().error);
+    out.stop().unwrap();
+    check_media(&path, 2.0, 0.3);
+    let tracks = audio_tracks(&path);
+    assert_eq!(tracks.len(), 2);
+    // The idle track trails by at most the padding threshold (0.5 s).
+    assert!(tracks[1].2 > 1.4, "{tracks:?}");
+}
+
+#[test]
+fn flv_keeps_only_the_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one.flv");
+    let mut cfg = config(OutputTarget::File(path.clone()), Container::Flv);
+    cfg.audio_tracks = vec!["Mix".into(), "Mic".into()];
+    let out = Output::start(cfg).unwrap();
+    feed(1.0, |f| out.push_video(f), |a| {
+        out.push_audio(a);
+        out.push_audio_track(1, a);
+    });
+    out.stop().unwrap();
+    assert_eq!(audio_tracks(&path).len(), 1);
+}
+
+#[test]
+fn replay_buffer_keeps_all_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(OutputTarget::File("ignored".into()), Container::Mkv);
+    cfg.audio_tracks = vec!["Mix".into(), "Music".into()];
+    let rb = ReplayBuffer::start(cfg, 2).unwrap();
+    let mut chunk = 0usize;
+    feed(
+        4.0,
+        |f| rb.push_video(f),
+        |a| {
+            rb.push_audio(a);
+            rb.push_audio_track(1, &tone(chunk * 480, 500.0));
+            chunk += 1;
+        },
+    );
+    for ext in ["mkv", "mp4"] {
+        let path = dir.path().join(format!("replay.{ext}"));
+        rb.save(&path).unwrap();
+        check_media(&path, 3.0, 1.6);
+        let tracks = audio_tracks(&path);
+        eprintln!("replay {ext}: {tracks:?}");
+        assert_eq!(tracks.len(), 2, "{tracks:?}");
+        if ext == "mkv" {
+            assert_eq!(tracks[0].0, "Mix");
+            assert_eq!(tracks[1].0, "Music");
+        } else {
+            assert_eq!(tracks[1].1, "Music");
+        }
+        assert!((tracks[0].2 - tracks[1].2).abs() < 0.2, "{tracks:?}");
+    }
     rb.stop().unwrap();
 }

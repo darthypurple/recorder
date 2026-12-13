@@ -26,6 +26,8 @@ pub struct ReplayBuffer {
     pipe: Pipeline,
     dir: PathBuf,
     max_seconds: u32,
+    /// Audio track names (MPEG-TS segments cannot store titles; applied on save).
+    tracks: Vec<String>,
     /// Held while pruning or collecting segments so `save` never races a deletion.
     lock: Arc<Mutex<()>>,
     stop_flag: Arc<AtomicBool>,
@@ -58,8 +60,9 @@ impl ReplayBuffer {
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let pattern = dir.join("seg%08d.ts").to_string_lossy().into_owned();
 
-        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, |audio_url| {
-            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_url);
+        let tracks = cfg.audio_tracks.clone();
+        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, tracks.len(), |audio_urls| {
+            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_urls);
             a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, Purpose::Replay));
             a.extend(args::audio_args(&cfg.encoder));
             a.extend(
@@ -111,15 +114,22 @@ impl ReplayBuffer {
             })?
         };
 
-        Ok(Self { pipe, dir, max_seconds, lock, stop_flag, pruner: Some(pruner) })
+        Ok(Self { pipe, dir, max_seconds, tracks, lock, stop_flag, pruner: Some(pruner) })
     }
 
     pub fn push_video(&self, f: &VideoFrame) {
         self.pipe.push_video(f);
     }
 
+    /// Queue audio for track 0 (the mix).
     pub fn push_audio(&self, b: &AudioBuffer) {
-        self.pipe.push_audio(b);
+        self.pipe.push_audio(0, b);
+    }
+
+    /// Queue audio for track `track` (index into `OutputConfig::audio_tracks`);
+    /// out-of-range tracks are ignored. See [`crate::Output::push_audio_track`].
+    pub fn push_audio_track(&self, track: usize, b: &AudioBuffer) {
+        self.pipe.push_audio(track, b);
     }
 
     pub fn stats(&self) -> OutputStats {
@@ -166,7 +176,15 @@ impl ReplayBuffer {
         let mut cmd = ffmpeg_command();
         cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-fflags", "+genpts", "-i"])
             .arg(&concat)
-            .args(["-map", "0", "-c", "copy"]);
+            .args(["-c", "copy"]);
+        if ext == "flv" {
+            // FLV holds a single audio track: keep the mix.
+            cmd.args(["-map", "0:v", "-map", "0:a:0?"]);
+            cmd.args(args::audio_track_metadata_args(&self.tracks[..self.tracks.len().min(1)], false));
+        } else {
+            cmd.args(["-map", "0"]);
+            cmd.args(args::audio_track_metadata_args(&self.tracks, ext == "mp4" || ext == "mov"));
+        }
         if ext == "mp4" || ext == "mov" {
             cmd.args(["-movflags", "+faststart"]);
         }

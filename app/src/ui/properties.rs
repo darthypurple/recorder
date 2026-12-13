@@ -183,7 +183,7 @@ impl RecorderApp {
         if ui
             .add_enabled(
                 !busy,
-                egui::Button::new(if busy { "Refreshing…" } else { "⟳ Refresh" }),
+                egui::Button::new(if busy { "Refreshing…" } else { "Refresh" }),
             )
             .clicked()
         {
@@ -392,6 +392,44 @@ impl RecorderApp {
                     self.refresh_button(ui);
                 });
             }
+            SourceKind::ApplicationAudio { app } => {
+                ui.horizontal(|ui| {
+                    ui.label("Application");
+                    device_combo(
+                        ui,
+                        "prop_app_audio",
+                        app,
+                        &dev.applications,
+                        "(select an application)",
+                    );
+                    self.refresh_button(ui);
+                });
+                if dev.loaded && dev.applications.is_empty() {
+                    ui.label(
+                        RichText::new("No application is playing audio right now.")
+                            .color(theme::WARN),
+                    );
+                }
+                ui.label(
+                    RichText::new(
+                        "Start playing audio in the app if it isn't listed, then click Refresh.",
+                    )
+                    .weak(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Only this application's sound is captured. It is silent while the app \
+                         is not playing and reconnects when the app restarts.",
+                    )
+                    .weak(),
+                );
+                #[cfg(target_os = "windows")]
+                ui.label(
+                    RichText::new("Needs Windows 10 version 2004 or newer.")
+                        .weak()
+                        .small(),
+                );
+            }
         }
     }
 
@@ -533,24 +571,11 @@ impl RecorderApp {
                 ui.label(RichText::new("Nothing playing (or player not found).").weak());
             }
         }
-        ui.horizontal(|ui| {
-            for (label, cmd) in [
-                ("⏮", PlaybackCommand::Previous),
-                (
-                    if track.as_ref().is_some_and(|t| t.playing) {
-                        "⏸"
-                    } else {
-                        "▶"
-                    },
-                    PlaybackCommand::PlayPause,
-                ),
-                ("⏭", PlaybackCommand::Next),
-            ] {
-                if ui.button(RichText::new(label).size(16.0)).clicked() {
-                    self.music_command(provider.clone(), cmd);
-                }
-            }
-        });
+        if let Some(cmd) =
+            super::music::playback_buttons(ui, track.as_ref().is_some_and(|t| t.playing))
+        {
+            self.music_command(provider.clone(), cmd);
+        }
     }
 }
 

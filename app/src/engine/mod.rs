@@ -24,7 +24,7 @@ use recorder_audio::Mixer;
 use recorder_core::{AudioLevels, SceneCollection, Settings, SourceId, VideoFrame, VideoSource};
 use recorder_music::MusicService;
 
-pub use outputs::ActiveOutputs;
+pub use outputs::{audio_track_layout, supports_multitrack, ActiveOutputs};
 
 /// Commands sent from the UI to the engine control thread.
 #[derive(Debug)]
@@ -92,6 +92,9 @@ pub struct EngineStatus {
     pub source_pending: HashSet<SourceId>,
     pub levels: HashMap<SourceId, AudioLevels>,
     pub master: AudioLevels,
+    /// Source of each extra audio track of the running recording (entry `i` is
+    /// track `i + 2` counting from 1; track 1 is the mix). Empty = single track.
+    pub recording_tracks: Vec<SourceId>,
 }
 
 impl EngineStatus {
@@ -358,5 +361,210 @@ mod tests {
             names.iter().any(|n| n.starts_with("Replay")),
             "no replay: {names:?} {events:?}"
         );
+    }
+
+    fn ffmpeg_available() -> bool {
+        let ok = |bin: &str| {
+            std::process::Command::new(bin)
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        ok("ffmpeg") && ok("ffprobe")
+    }
+
+    /// Writes a few seconds of a sine tone to a WAV file.
+    fn sine_wav(path: &std::path::Path, freq: u32) {
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency={freq}:duration=8"))
+            .args(["-ac", "2", "-ar", "48000"])
+            .arg(path)
+            .status()
+            .expect("run ffmpeg");
+        assert!(st.success(), "ffmpeg could not generate {}", path.display());
+    }
+
+    /// (title, codec) of every audio stream in `file`.
+    fn audio_streams(file: &std::path::Path) -> Vec<String> {
+        let out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index,codec_name:stream_tags=title",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(file)
+            .output()
+            .expect("run ffprobe");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+
+    /// Peak level (dB) of audio stream `index` of `file`, via ffmpeg volumedetect.
+    fn max_volume(file: &std::path::Path, index: usize) -> f32 {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-nostats", "-i"])
+            .arg(file)
+            .args(["-map", &format!("0:a:{index}"), "-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .expect("run ffmpeg");
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .find_map(|l| {
+                let v = l.split("max_volume:").nth(1)?;
+                v.trim().trim_end_matches("dB").trim().parse().ok()
+            })
+            .unwrap_or(f32::NEG_INFINITY)
+    }
+
+    /// Two audio sources + separate tracks on → the MKV has the mix plus one
+    /// named track per source, in mixer order.
+    #[test]
+    fn records_one_track_per_audio_source() {
+        if !ffmpeg_available() {
+            eprintln!("ffmpeg/ffprobe not found; skipping");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("recorder-multitrack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone_a = dir.join("tone-a.wav");
+        let tone_b = dir.join("tone-b.wav");
+        sine_wav(&tone_a, 440);
+        sine_wav(&tone_b, 660);
+
+        let settings = Settings {
+            video: recorder_core::VideoSettings {
+                base_width: 320,
+                base_height: 180,
+                output_width: 320,
+                output_height: 180,
+                fps: 30,
+            },
+            recording: recorder_core::RecordingSettings {
+                directory: dir.clone(),
+                filename_format: "multitrack".into(),
+                container: recorder_core::Container::Mkv,
+                separate_audio_tracks: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut collection = SceneCollection::default();
+        let bars = SourceConfig {
+            id: SourceId::new(),
+            name: "bars".into(),
+            kind: SourceKind::TestPattern {
+                width: 320,
+                height: 180,
+            },
+        };
+        let voice = SourceConfig {
+            id: SourceId::new(),
+            name: "Voice".into(),
+            kind: SourceKind::MediaFile {
+                path: tone_a.clone(),
+                looping: true,
+            },
+        };
+        let music = SourceConfig {
+            id: SourceId::new(),
+            name: "Music".into(),
+            kind: SourceKind::MediaFile {
+                path: tone_b.clone(),
+                looping: true,
+            },
+        };
+        collection.scenes[0].items.push(SceneItem::new(bars.id));
+        // "Voice" is a scene item, "Music" is global (in no scene, always live).
+        collection.scenes[0].items.push(SceneItem::new(voice.id));
+        collection.sources.extend([bars, voice.clone(), music.clone()]);
+        crate::persistence::ensure_mixer_channels(&mut collection);
+        assert_eq!(collection.mixer.len(), 2);
+
+        let service = Arc::new(MusicService::new(MusicSettings::default()));
+        let mut engine = Engine::start(&settings, &collection, service);
+        // Let the sources start.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let st = engine.status();
+            if st.source_pending.is_empty()
+                && st.levels.contains_key(&voice.id)
+                && st.levels.contains_key(&music.id)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        engine.send(Command::StartRecording);
+        std::thread::sleep(Duration::from_millis(500));
+        let st = engine.status();
+        assert!(
+            st.recording.is_some(),
+            "recording did not start: {:?}",
+            engine.poll_events()
+        );
+        assert_eq!(st.recording_tracks, vec![voice.id, music.id]);
+        std::thread::sleep(Duration::from_secs(3));
+        engine.send(Command::StopRecording);
+        std::thread::sleep(Duration::from_millis(500));
+        let events: Vec<String> = engine.poll_events().into_iter().map(|e| e.text).collect();
+        engine.shutdown(Duration::from_secs(10));
+
+        let file = dir.join("multitrack.mkv");
+        let streams = audio_streams(&file);
+        eprintln!("ffprobe audio streams of {}:", file.display());
+        for s in &streams {
+            eprintln!("  {s}");
+        }
+        let peaks: Vec<f32> = (0..streams.len()).map(|i| max_volume(&file, i)).collect();
+        eprintln!("  max volume per audio track (dB): {peaks:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(streams.len(), 3, "expected mix + 2 tracks: {streams:?} {events:?}");
+        assert!(
+            peaks.iter().all(|db| *db > -30.0),
+            "a track is silent: {peaks:?}"
+        );
+        let titles: Vec<&str> = streams
+            .iter()
+            .map(|s| s.rsplit(',').next().unwrap_or(""))
+            .collect();
+        assert_eq!(titles, ["Mix", "Voice", "Music"], "{streams:?}");
+    }
+
+    #[test]
+    fn track_layout_follows_mixer_order_and_settings() {
+        let mut collection = SceneCollection::default();
+        let mk = |name: &str, kind: SourceKind| SourceConfig {
+            id: SourceId::new(),
+            name: name.into(),
+            kind,
+        };
+        let mic = mk("Mic", SourceKind::AudioInput { device: None });
+        let cam = mk("Cam", SourceKind::TestPattern { width: 8, height: 8 });
+        let music = mk("Music", SourceKind::ApplicationAudio { app: None });
+        let dead = mk("Broken", SourceKind::AudioOutput { device: None });
+        collection
+            .sources
+            .extend([mic.clone(), cam, music.clone(), dead.clone()]);
+        crate::persistence::ensure_mixer_channels(&mut collection);
+        let mut settings = Settings::default();
+        let live = |id: SourceId| id != dead.id;
+        let layout = audio_track_layout(&settings, &collection, live);
+        let names: Vec<&str> = layout.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["Mic", "Music"]);
+        settings.recording.container = recorder_core::Container::Flv;
+        assert!(audio_track_layout(&settings, &collection, live).is_empty());
+        settings.recording.container = recorder_core::Container::Mp4;
+        settings.recording.separate_audio_tracks = false;
+        assert!(audio_track_layout(&settings, &collection, live).is_empty());
     }
 }

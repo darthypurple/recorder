@@ -1,15 +1,19 @@
-//! One ffmpeg encoder process fed by two writer threads.
+//! One ffmpeg encoder process fed by a video writer thread and one writer thread per
+//! audio track.
 //!
 //! * Video: raw RGBA frames on ffmpeg's stdin.
-//! * Audio: interleaved f32le over a localhost TCP connection (`-i tcp://127.0.0.1:PORT`).
-//!   This works identically on Linux and Windows. ffmpeg connects as a client; the
+//! * Audio: each track is interleaved f32le over its own localhost TCP connection
+//!   (`-i tcp://127.0.0.1:PORT`, one listener per track).
+//!   This works identically on Linux and Windows. ffmpeg connects as a client; each
 //!   connection is queued in the listen backlog so ffmpeg never blocks waiting for us,
-//!   and our audio writer thread accepts it whenever it gets there.
+//!   and the track's writer thread accepts it whenever it gets there.
 //!
 //! `push_*` never block: they `try_send` into bounded channels. Video frames that don't
 //! fit are dropped (and counted); the video writer re-times by PTS and repeats the
 //! previous frame to fill gaps so output stays constant-frame-rate and in sync with
-//! audio. Audio that doesn't fit is replaced by an equal amount of silence.
+//! audio. Audio that doesn't fit is replaced by an equal amount of silence, and a track
+//! that stops receiving audio while others continue is padded with silence so ffmpeg
+//! (which interleaves all inputs) never stalls waiting for it.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -21,7 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use parking_lot::Mutex;
 use recorder_core::{AudioBuffer, AudioFormat, VideoFrame, VideoSettings};
 
@@ -33,6 +37,9 @@ const AUDIO_QUEUE: usize = 500;
 const STDERR_LINES: usize = 40;
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(20);
+/// A track this far behind the furthest track (no pushes while others get audio) is
+/// padded with silence.
+const MAX_TRACK_LAG_MS: u64 = 500;
 
 /// Build a `Command` for ffmpeg (no console window on Windows).
 pub(crate) fn ffmpeg_command() -> Command {
@@ -76,7 +83,12 @@ struct Shared {
     pushed: AtomicU64,
     dropped: AtomicU64,
     written: AtomicU64,
-    pending_silence: AtomicU64,
+    /// Per audio track: samples of silence the writer must insert before its next data.
+    pending_silence: Vec<AtomicU64>,
+    /// Per audio track: samples accounted so far (queued + substituted silence).
+    audio_pushed: Vec<AtomicU64>,
+    /// Lag (in samples) after which a silent track is padded to catch up.
+    max_track_lag: u64,
     stopping: AtomicBool,
     pause: Mutex<PauseState>,
     progress: Mutex<Progress>,
@@ -104,18 +116,21 @@ pub(crate) struct Pipeline {
     shared: Arc<Shared>,
     child: Arc<Mutex<Child>>,
     video_tx: Option<Sender<VideoMsg>>,
-    audio_tx: Option<Sender<Vec<f32>>>,
+    audio_tx: Vec<Sender<Vec<f32>>>,
+    out_of_range_logged: AtomicBool,
     audio_format: AudioFormat,
     threads: Vec<JoinHandle<()>>,
     finished: bool,
 }
 
 impl Pipeline {
-    /// Spawn ffmpeg. `build_args(audio_url)` returns the complete argument list.
+    /// Spawn ffmpeg with `tracks` (at least 1) audio inputs. `build_args(audio_urls)`
+    /// returns the complete argument list; `audio_urls[i]` is track `i`'s input.
     pub(crate) fn spawn(
         video: &VideoSettings,
         audio: AudioFormat,
-        build_args: impl FnOnce(&str) -> Vec<String>,
+        tracks: usize,
+        build_args: impl FnOnce(&[String]) -> Vec<String>,
     ) -> Result<Self> {
         if video.output_width == 0 || video.output_height == 0 || video.fps == 0 {
             bail!("invalid video settings {}x{}@{}", video.output_width, video.output_height, video.fps);
@@ -123,9 +138,15 @@ impl Pipeline {
         if audio.channels == 0 || audio.sample_rate == 0 {
             bail!("invalid audio format {audio:?}");
         }
-        let listener = TcpListener::bind("127.0.0.1:0").context("binding audio socket")?;
-        let port = listener.local_addr()?.port();
-        let args = build_args(&format!("tcp://127.0.0.1:{port}"));
+        let tracks = tracks.max(1);
+        let mut listeners = Vec::with_capacity(tracks);
+        let mut urls = Vec::with_capacity(tracks);
+        for _ in 0..tracks {
+            let l = TcpListener::bind("127.0.0.1:0").context("binding audio socket")?;
+            urls.push(format!("tcp://127.0.0.1:{}", l.local_addr()?.port()));
+            listeners.push(l);
+        }
+        let args = build_args(&urls);
         log::info!("starting ffmpeg {}", args.join(" "));
 
         let mut child = ffmpeg_command()
@@ -146,7 +167,9 @@ impl Pipeline {
             pushed: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             written: AtomicU64::new(0),
-            pending_silence: AtomicU64::new(0),
+            pending_silence: (0..tracks).map(|_| AtomicU64::new(0)).collect(),
+            audio_pushed: (0..tracks).map(|_| AtomicU64::new(0)).collect(),
+            max_track_lag: (audio.sample_rate as u64 * audio.channels as u64) * MAX_TRACK_LAG_MS / 1000,
             stopping: AtomicBool::new(false),
             pause: Mutex::new(PauseState::default()),
             progress: Mutex::new(Progress::default()),
@@ -156,7 +179,6 @@ impl Pipeline {
         });
         let child = Arc::new(Mutex::new(child));
         let (video_tx, video_rx) = bounded(VIDEO_QUEUE);
-        let (audio_tx, audio_rx) = bounded(AUDIO_QUEUE);
 
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(format!("ffmpeg-{name}")).spawn(f).expect("spawn thread")
@@ -166,9 +188,12 @@ impl Pipeline {
             let s = shared.clone();
             threads.push(spawn("video", Box::new(move || video_writer(s, stdin, video_rx))));
         }
-        {
+        let mut audio_tx = Vec::with_capacity(tracks);
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let (tx, rx) = bounded(AUDIO_QUEUE);
+            audio_tx.push(tx);
             let s = shared.clone();
-            threads.push(spawn("audio", Box::new(move || audio_writer(s, listener, audio_rx))));
+            threads.push(spawn(&format!("audio{i}"), Box::new(move || audio_writer(s, i, listener, rx))));
         }
         {
             let s = shared.clone();
@@ -188,7 +213,8 @@ impl Pipeline {
             shared,
             child,
             video_tx: Some(video_tx),
-            audio_tx: Some(audio_tx),
+            audio_tx,
+            out_of_range_logged: AtomicBool::new(false),
             audio_format: audio,
             threads,
             finished: false,
@@ -232,18 +258,37 @@ impl Pipeline {
         }
     }
 
-    pub(crate) fn push_audio(&self, buf: &AudioBuffer) {
-        let Some(tx) = &self.audio_tx else { return };
-        if self.shared.pause.lock().paused || buf.samples.is_empty() {
+    pub(crate) fn push_audio(&self, track: usize, buf: &AudioBuffer) {
+        let Some(tx) = self.audio_tx.get(track) else {
+            if !self.audio_tx.is_empty() && !self.out_of_range_logged.swap(true, Ordering::Relaxed) {
+                log::debug!("output: ignoring audio for track {track} (output has {} tracks)", self.audio_tx.len());
+            }
+            return;
+        };
+        let s = &self.shared;
+        if s.pause.lock().paused || buf.samples.is_empty() {
             return;
         }
         if buf.format != self.audio_format {
             log::warn!("output: audio format {:?} != {:?}, dropping", buf.format, self.audio_format);
             return;
         }
-        if let Err(TrySendError::Full(v)) = tx.try_send(buf.samples.clone()) {
+        let len = buf.samples.len() as u64;
+        if let Err(TrySendError::Full(_)) = tx.try_send(buf.samples.clone()) {
             // Keep the timeline intact: the writer inserts the same amount of silence.
-            self.shared.pending_silence.fetch_add(v.len() as u64, Ordering::Relaxed);
+            s.pending_silence[track].fetch_add(len, Ordering::Relaxed);
+        }
+        let reached = s.audio_pushed[track].fetch_add(len, Ordering::Relaxed) + len;
+        // ffmpeg interleaves all audio inputs, so a track that stopped receiving audio
+        // would eventually stall the whole encode: pad such tracks with silence.
+        let ch = self.audio_format.channels as u64;
+        for (j, pushed) in s.audio_pushed.iter().enumerate() {
+            let have = pushed.load(Ordering::Relaxed);
+            if j != track && reached > have + s.max_track_lag {
+                let deficit = (reached - have) / ch * ch;
+                pushed.fetch_add(deficit, Ordering::Relaxed);
+                s.pending_silence[j].fetch_add(deficit, Ordering::Relaxed);
+            }
         }
     }
 
@@ -292,7 +337,7 @@ impl Pipeline {
         // Dropping the senders lets the writers drain their queues and close the pipes,
         // which makes ffmpeg see EOF and finalize the file.
         self.video_tx = None;
-        self.audio_tx = None;
+        self.audio_tx.clear();
 
         let deadline = Instant::now() + STOP_TIMEOUT;
         let mut killed = false;
@@ -397,18 +442,27 @@ fn accept_with_timeout(s: &Shared, listener: &TcpListener) -> Option<TcpStream> 
     }
 }
 
-fn audio_writer(s: Arc<Shared>, listener: TcpListener, rx: Receiver<Vec<f32>>) {
+fn audio_writer(s: Arc<Shared>, track: usize, listener: TcpListener, rx: Receiver<Vec<f32>>) {
     let Some(mut conn) = accept_with_timeout(&s, &listener) else {
         if s.exit.lock().is_none() {
-            s.set_error("ffmpeg never connected to the audio input".into());
+            s.set_error(format!("ffmpeg never connected to audio input {track}"));
         }
         return;
     };
     drop(listener);
     let mut bytes: Vec<u8> = Vec::new();
-    for samples in rx.iter() {
+    loop {
+        let samples = match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(v) => v,
+            // Nothing queued: still flush silence owed to this track (see push_audio).
+            Err(RecvTimeoutError::Timeout) => Vec::new(),
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let silence = s.pending_silence[track].swap(0, Ordering::Relaxed) as usize;
+        if samples.is_empty() && silence == 0 {
+            continue;
+        }
         bytes.clear();
-        let silence = s.pending_silence.swap(0, Ordering::Relaxed) as usize;
         bytes.resize(silence * 4, 0);
         bytes.reserve(samples.len() * 4);
         for v in &samples {
@@ -416,7 +470,7 @@ fn audio_writer(s: Arc<Shared>, listener: TcpListener, rx: Receiver<Vec<f32>>) {
         }
         if conn.write_all(&bytes).is_err() {
             if !s.stopping.load(Ordering::Relaxed) {
-                log::warn!("ffmpeg audio socket closed");
+                log::warn!("ffmpeg audio socket {track} closed");
             }
             break;
         }

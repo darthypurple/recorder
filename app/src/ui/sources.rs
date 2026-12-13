@@ -63,6 +63,7 @@ pub fn default_kinds(base: (u32, u32)) -> Vec<SourceKind> {
         },
         SourceKind::AudioInput { device: None },
         SourceKind::AudioOutput { device: None },
+        SourceKind::ApplicationAudio { app: None },
     ]
 }
 

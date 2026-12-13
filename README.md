@@ -13,7 +13,11 @@ an egui interface, and encodes with `ffmpeg`.
   images, media files (video + audio, optional loop), colour, text, test pattern,
   and a **Now Playing (Music)** overlay.
 - **Audio sources:** microphone/line-in, desktop audio (loopback / monitor of an
-  output), and the audio track of media files.
+  output), a single application (for example the music player), and the audio
+  track of media files.
+- **Multi-track recording:** every audio source is recorded to its own named
+  audio track (track 1 is always the full mix), so voice, game, desktop and
+  music can be edited separately afterwards.
 - **Audio mixer:** per-source meters with green/yellow/red zones and peak hold,
   volume from −60 to +26 dB, mute, monitoring (hear it locally on a chosen device),
   and stereo balance. A master meter shows the mixed output.
@@ -32,8 +36,9 @@ an egui interface, and encodes with `ffmpeg`.
 - **Screenshots** of the program output (PNG).
 - **Music integration:** shows the current track from Spotify (linked account)
   or from any system media player. That includes YouTube Music in a browser or
-  desktop app. The panel has album art and previous / play-pause / next
-  controls.
+  desktop app. The Music dock next to Sources has album art, previous /
+  play-pause / next controls, and one-click buttons for a separate music audio
+  track and a Now Playing overlay.
 - **Status bar** with REC and LIVE timers, bitrate, dropped and lagged frames,
   render time and FPS. A stats window shows more detail.
 - **Hotkeys** for recording, streaming, pause, save replay, screenshot,
@@ -156,6 +161,42 @@ Play YouTube Music in your browser or a desktop wrapper. It shows up under
 Choose **System media (any player)** to follow whichever player is active. To
 pin one player, choose **Specific player** and enter part of its name (for
 example `youtube`, `firefox`, `spotify`).
+
+## Multi-track audio and the music track
+
+With **Settings → Output / Recording → Separate audio track per source** (on by
+default), each recording carries:
+
+- **Track 1 "Mix":** everything you hear, exactly like a single-track recording.
+- **Track 2, 3, …:** one track per audio source, after its volume fader and
+  mute, named after the source ("Mic/Aux", "Desktop Audio", "Music", …), in the
+  order of the Audio Mixer.
+
+Each mixer strip shows which track it records to ("Track 3"). The track list is
+fixed when a recording starts; a source added during a recording is in the mix
+and gets its own track from the next recording. MKV, MP4 and MOV keep all
+tracks (MKV is recommended); FLV holds only the mix, and streams always carry
+only the mix. Many video players only play track 1. Editors such as DaVinci
+Resolve, Kdenlive, Shotcut and Premiere import every track.
+
+**Music on its own track.** In the **Music** dock (next to Sources), click
+**Add music audio track**. Recorder looks for the player that is playing (for
+example Spotify, or the browser playing YouTube Music) and adds a global
+**Application Audio Capture** source named "Music" that captures only that
+application. If the player isn't found, its properties open so you can pick the
+application from the list; start playing audio in the app if it isn't listed.
+You can also add one from **Sources → Add → Application Audio Capture**.
+
+- **Linux:** per-application capture through PipeWire (the app's playback
+  stream). PulseAudio-only systems can't capture single applications.
+- **Windows:** per-process loopback capture, which needs Windows 10 version
+  2004 or newer.
+
+Desktop audio still contains the music too, so the music is on two tracks. In
+the editor, mute one of them: mute "Music" to drop the music, or mute "Desktop
+Audio" to keep only the music and your other tracks. While recording you can
+also lower the Music fader so the music does not drown out your voice in the
+mix.
 
 ## Hotkeys
 

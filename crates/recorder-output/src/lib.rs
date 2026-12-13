@@ -1,8 +1,9 @@
 //! Recording, streaming and replay-buffer outputs for Recorder.
 //!
 //! Every output drives an `ffmpeg` subprocess (no ffmpeg bindings): raw RGBA video is
-//! written to ffmpeg's stdin and interleaved f32le audio is sent over a localhost TCP
-//! socket, so the same code works on Linux and Windows. `ffmpeg` (or `ffmpeg.exe`) must be
+//! written to ffmpeg's stdin and interleaved f32le audio (one or more tracks, see
+//! [`OutputConfig::audio_tracks`]) is sent over localhost TCP sockets,
+//! so the same code works on Linux and Windows. `ffmpeg` (or `ffmpeg.exe`) must be
 //! on `PATH`; set `RECORDER_FFMPEG` to override the binary.
 //!
 //! The engine is expected to deliver constant-frame-rate video (`push_video` once per
@@ -48,6 +49,11 @@ pub struct OutputConfig {
     /// `output_width × output_height @ fps` is what `push_video` must deliver.
     pub video: VideoSettings,
     pub audio: AudioFormat,
+    /// Names of the audio tracks, in order; track 0 is the full mix. Empty => a single
+    /// unnamed track (fed by `push_audio`). Each name becomes the track's title (and
+    /// `handler_name` in MP4/MOV); track 0 is the default track. FLV (RTMP streams and
+    /// `.flv` files) can carry only one audio track, so only track 0 is kept there.
+    pub audio_tracks: Vec<String>,
 }
 
 /// Live statistics of an output.
@@ -77,6 +83,16 @@ pub struct Output {
 impl Output {
     pub fn start(cfg: OutputConfig) -> Result<Output> {
         let codec = resolve_codec(cfg.encoder.encoder)?;
+        let flv = match &cfg.target {
+            OutputTarget::File(_) => cfg.container == Container::Flv,
+            OutputTarget::Stream { url } => args::stream_muxer_args(url).ends_with(&["flv".to_string()]),
+        };
+        let mp4_like = matches!(cfg.target, OutputTarget::File(_)) && matches!(cfg.container, Container::Mp4 | Container::Mov);
+        let mut names = cfg.audio_tracks.clone();
+        if flv && names.len() > 1 {
+            log::info!("FLV carries one audio track; recording only \"{}\"", names[0]);
+            names.truncate(1);
+        }
         let (purpose, muxer, dest) = match &cfg.target {
             OutputTarget::File(path) => {
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -91,10 +107,11 @@ impl Output {
                 (Purpose::Stream, args::stream_muxer_args(url), url.clone())
             }
         };
-        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, |audio_url| {
-            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_url);
+        let pipe = Pipeline::spawn(&cfg.video, cfg.audio, names.len(), |audio_urls| {
+            let mut a = args::input_args(&cfg.video, cfg.audio, codec, audio_urls);
             a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose));
             a.extend(args::audio_args(&cfg.encoder));
+            a.extend(args::audio_track_metadata_args(&names, mp4_like));
             a.extend(muxer);
             a.push(dest);
             a
@@ -107,9 +124,17 @@ impl Output {
         self.pipe.push_video(frame);
     }
 
-    /// Queue audio in the configured format. Never blocks.
+    /// Queue audio for track 0 (the mix) in the configured format. Never blocks.
     pub fn push_audio(&self, buf: &AudioBuffer) {
-        self.pipe.push_audio(buf);
+        self.pipe.push_audio(0, buf);
+    }
+
+    /// Queue audio for track `track` (index into [`OutputConfig::audio_tracks`]).
+    /// Out-of-range tracks (including tracks dropped for FLV) are ignored. Every track
+    /// should receive the same amount of audio; a track that stops receiving audio
+    /// while others continue is padded with silence. Never blocks.
+    pub fn push_audio_track(&self, track: usize, buf: &AudioBuffer) {
+        self.pipe.push_audio(track, buf);
     }
 
     /// While paused, pushes are discarded and the paused interval is cut from the output.
@@ -230,6 +255,7 @@ mod tests {
             container: Container::Mp4,
             filename_format: "rec %Y".into(),
             encoder: EncoderSettings::default(),
+            separate_audio_tracks: true,
         };
         let p = recording_path(&settings);
         let year = chrono::Local::now().format("%Y").to_string();

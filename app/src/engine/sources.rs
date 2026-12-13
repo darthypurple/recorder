@@ -67,6 +67,9 @@ impl SourceManager {
                 None => {
                     self.applied.insert(*id, (*cfg).clone());
                     self.create(shared, (*cfg).clone());
+                    if cfg.kind.has_audio() {
+                        super::outputs::note_new_audio_source(shared, *id);
+                    }
                 }
             }
         }
@@ -190,7 +193,9 @@ fn create_video(
         SourceKind::NowPlaying { .. } => {
             recorder_music::create_now_playing_source(cfg, shared.music.clone())
         }
-        SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => Ok(None),
+        SourceKind::AudioInput { .. }
+        | SourceKind::AudioOutput { .. }
+        | SourceKind::ApplicationAudio { .. } => Ok(None),
         _ => recorder_capture::create_video_source(cfg),
     }
 }
@@ -203,7 +208,9 @@ fn create_audio(
         SourceKind::MediaFile { path, looping } => {
             recorder_audio::create_media_audio_source(path, *looping, fmt).map(Some)
         }
-        SourceKind::AudioInput { .. } | SourceKind::AudioOutput { .. } => {
+        SourceKind::AudioInput { .. }
+        | SourceKind::AudioOutput { .. }
+        | SourceKind::ApplicationAudio { .. } => {
             recorder_audio::create_audio_source(cfg, fmt)
         }
         _ => Ok(None),

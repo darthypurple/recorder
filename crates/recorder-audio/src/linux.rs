@@ -21,7 +21,7 @@ pub const PA_PREFIX: &str = "pa:";
 
 const STARTUP_CHECK: Duration = Duration::from_millis(200);
 
-fn run_json(program: &str, args: &[&str]) -> Option<Value> {
+pub(crate) fn run_json(program: &str, args: &[&str]) -> Option<Value> {
     let path = find_program(program)?;
     let mut cmd = Command::new(path);
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::null());

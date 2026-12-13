@@ -6,6 +6,9 @@
 //!   `stream.capture.sink=true`, falling back to `ffmpeg -f pulse
 //!   -i <sink>.monitor`); on Windows WASAPI loopback through cpal.
 //! * Media files: `ffmpeg -re ... -f f32le -`.
+//! * Application audio: on Linux the application's PipeWire playback stream
+//!   node(s) via `pw-cat --record --target <serial>`; on Windows WASAPI process
+//!   loopback (`wasapi` crate).
 //!
 //! Every source converts to the engine `AudioFormat` and buffers into a
 //! lock-free ring that `AudioSource::drain` empties without blocking.
@@ -14,16 +17,20 @@ mod cpal_io;
 mod dsp;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod linux_app;
 mod mixer;
 mod process;
 mod ring;
+#[cfg(windows)]
+mod windows_app;
 
 use std::path::Path;
 
 use recorder_core::{AudioFormat, AudioSource, DeviceInfo, SourceConfig, SourceKind};
 
 pub use dsp::{db_to_linear, linear_to_db};
-pub use mixer::Mixer;
+pub use mixer::{MixOutput, Mixer};
 
 /// Selectable capture devices for `SourceKind::AudioInput`.
 pub fn list_input_devices() -> Vec<DeviceInfo> {
@@ -44,14 +51,82 @@ pub fn list_output_devices() -> Vec<DeviceInfo> {
     cpal_io::list_cpal_outputs()
 }
 
-/// Create a live audio source for `AudioInput` / `AudioOutput` kinds;
-/// `Ok(None)` for everything else (media files: `create_media_audio_source`).
+/// Applications currently producing audio, for `SourceKind::ApplicationAudio`.
+/// Ids are stable across stream/application restarts: Linux
+/// `pw-app:<application.process.binary or application.name>`, Windows
+/// `exe:<name.exe>`. Empty where unsupported (no PipeWire, macOS).
+pub fn list_applications() -> Vec<DeviceInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_app::list_applications()
+    }
+    #[cfg(windows)]
+    {
+        windows_app::list_applications()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        Vec::new()
+    }
+}
+
+/// First application whose id or name contains `needle` (case-insensitive),
+/// e.g. "spotify", "chrome", "firefox".
+pub fn find_application(needle: &str) -> Option<DeviceInfo> {
+    find_in(list_applications(), needle)
+}
+
+fn find_in(apps: Vec<DeviceInfo>, needle: &str) -> Option<DeviceInfo> {
+    let n = needle.trim().to_lowercase();
+    if n.is_empty() {
+        return None;
+    }
+    apps.into_iter().find(|a| a.id.to_lowercase().contains(&n) || a.name.to_lowercase().contains(&n))
+}
+
+/// Create a live audio source for `AudioInput` / `AudioOutput` /
+/// `ApplicationAudio` kinds; `Ok(None)` for everything else (media files:
+/// `create_media_audio_source`).
+///
+/// Application audio never fails just because the application is not playing:
+/// it delivers nothing (the mixer pads silence) until the app produces audio,
+/// and re-attaches when the app restarts. With `app: None` it stays silent.
 pub fn create_audio_source(cfg: &SourceConfig, fmt: AudioFormat) -> anyhow::Result<Option<Box<dyn AudioSource>>> {
     let fmt = sanitize(fmt);
     match &cfg.kind {
         SourceKind::AudioInput { device } => create_input(device.as_deref(), fmt).map(Some),
         SourceKind::AudioOutput { device } => create_desktop(device.as_deref(), fmt).map(Some),
+        SourceKind::ApplicationAudio { app } => create_app(app.as_deref(), fmt).map(Some),
         _ => Ok(None),
+    }
+}
+
+/// Produces no samples; the mixer pads it with silence.
+struct NullSource(AudioFormat);
+
+impl AudioSource for NullSource {
+    fn drain(&mut self, _out: &mut Vec<f32>) {}
+    fn format(&self) -> AudioFormat {
+        self.0
+    }
+}
+
+fn create_app(app: Option<&str>, fmt: AudioFormat) -> anyhow::Result<Box<dyn AudioSource>> {
+    let Some(app) = app.map(str::trim).filter(|a| !a.is_empty()) else {
+        return Ok(Box::new(NullSource(fmt)));
+    };
+    #[cfg(target_os = "linux")]
+    {
+        linux_app::app_capture(app, fmt)
+    }
+    #[cfg(windows)]
+    {
+        windows_app::app_capture(app, fmt)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        log::warn!("application audio capture is not supported on this platform ({app})");
+        Ok(Box::new(NullSource(fmt)))
     }
 }
 
@@ -119,6 +194,28 @@ mod tests {
             kind: SourceKind::Color { rgba: [0; 4], width: 1, height: 1 },
         };
         assert!(create_audio_source(&cfg, AudioFormat::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn find_application_matches_id_or_name() {
+        let apps = vec![
+            DeviceInfo { id: "pw-app:chrome".into(), name: "Google Chrome".into() },
+            DeviceInfo { id: "pw-app:spotify".into(), name: "Spotify".into() },
+        ];
+        assert_eq!(find_in(apps.clone(), "SPOT").unwrap().id, "pw-app:spotify");
+        assert_eq!(find_in(apps.clone(), "google").unwrap().id, "pw-app:chrome");
+        assert_eq!(find_in(apps.clone(), "chrome").unwrap().id, "pw-app:chrome");
+        assert!(find_in(apps.clone(), "firefox").is_none());
+        assert!(find_in(apps, " ").is_none());
+    }
+
+    #[test]
+    fn unset_application_is_silent_not_an_error() {
+        let cfg = SourceConfig { id: SourceId::new(), name: "a".into(), kind: SourceKind::ApplicationAudio { app: None } };
+        let mut src = create_audio_source(&cfg, AudioFormat::default()).unwrap().unwrap();
+        let mut out = Vec::new();
+        src.drain(&mut out);
+        assert!(out.is_empty());
     }
 
     /// Decode a generated sine file through ffmpeg in real time.

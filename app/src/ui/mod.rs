@@ -94,6 +94,10 @@ pub struct RecorderApp {
     pub rename: Option<RenameDialog>,
     pub show_about: bool,
     pub show_music: bool,
+    /// Provider shown in the Music dock.
+    pub music_dock_provider: recorder_core::MusicProvider,
+    /// Running "find the music player app" lookup (Music dock).
+    pub music_app_search: Option<crossbeam_channel::Receiver<Option<recorder_core::DeviceInfo>>>,
     pub show_stats: bool,
     confirm_exit: bool,
     allow_close: bool,
@@ -130,6 +134,14 @@ impl RecorderApp {
         let (bg_tx, bg_rx) = crossbeam_channel::unbounded();
         theme::apply(&cc.egui_ctx, settings.theme);
         let _ = persistence::save_settings(&settings);
+        let music_dock_provider = if matches!(
+            music.spotify_status(),
+            recorder_music::SpotifyStatus::Linked { .. }
+        ) {
+            recorder_core::MusicProvider::Spotify
+        } else {
+            recorder_core::MusicProvider::Mpris
+        };
         let _ = persistence::save_collection(&collection);
 
         Self {
@@ -158,6 +170,8 @@ impl RecorderApp {
             rename: None,
             show_about: false,
             show_music: false,
+            music_dock_provider,
+            music_app_search: None,
             show_stats: false,
             confirm_exit: false,
             allow_close: false,
@@ -997,7 +1011,8 @@ impl RecorderApp {
         ui.allocate_rect(full, egui::Sense::hover());
         let area = full.shrink2(egui::vec2(0.0, 2.0));
         let spacing = 6.0;
-        let widths = [0.15, 0.19, 0.36, 0.12, 0.18];
+        // Scenes, Sources, Music, Audio Mixer, Scene Transitions, Controls.
+        let widths = [0.12, 0.17, 0.19, 0.26, 0.11, 0.15];
         let usable = area.width() - spacing * (widths.len() as f32 - 1.0);
         let mut x = area.left();
         for (i, w) in widths.iter().enumerate() {
@@ -1014,8 +1029,9 @@ impl RecorderApp {
             match i {
                 0 => widgets::dock(ui, rect, "Scenes", |ui| self.scenes_dock(ui)),
                 1 => widgets::dock(ui, rect, "Sources", |ui| self.sources_dock(ui)),
-                2 => widgets::dock(ui, rect, "Audio Mixer", |ui| self.mixer_dock(ui)),
-                3 => widgets::dock(ui, rect, "Scene Transitions", |ui| {
+                2 => widgets::dock(ui, rect, "Music", |ui| self.music_dock(ui)),
+                3 => widgets::dock(ui, rect, "Audio Mixer", |ui| self.mixer_dock(ui)),
+                4 => widgets::dock(ui, rect, "Scene Transitions", |ui| {
                     self.transitions_dock(ui)
                 }),
                 _ => widgets::dock(ui, rect, "Controls", |ui| self.controls_dock(ui)),

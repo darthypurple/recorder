@@ -188,8 +188,10 @@ pub(crate) fn stream_muxer_args(url: &str) -> Vec<String> {
     }
 }
 
-/// Common leading options + the two inputs (raw RGBA video on stdin, f32le audio from `audio_url`).
-pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str, audio_url: &str) -> Vec<String> {
+/// Common leading options + the inputs (raw RGBA video on stdin, then one f32le audio
+/// input per entry of `audio_urls`) + the stream mapping (video, then the audio tracks
+/// in order).
+pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str, audio_urls: &[String]) -> Vec<String> {
     let mut a: Vec<String> = [
         "-hide_banner",
         "-nostdin",
@@ -204,43 +206,63 @@ pub(crate) fn input_args(video: &VideoSettings, audio: AudioFormat, codec: &str,
     .map(|s| s.to_string())
     .collect();
     a.extend(pre_input_args(codec));
-    // Both inputs are raw with their format given explicitly, so skip stream analysis.
-    // Older ffmpeg (6/7) otherwise spends seconds probing the real-time audio socket
+    // All inputs are raw with their format given explicitly, so skip stream analysis.
+    // Older ffmpeg (6/7) otherwise spends seconds probing the real-time audio sockets
     // without reading stdin, which stalls the video writer and drops frames.
-    a.extend(
-        [
-            "-probesize".to_string(),
-            "32".into(),
-            "-analyzeduration".into(),
-            "0".into(),
-            "-f".into(),
-            "rawvideo".into(),
-            "-pix_fmt".into(),
-            "rgba".into(),
-            "-s".into(),
-            format!("{}x{}", video.output_width, video.output_height),
-            "-framerate".into(),
-            video.fps.max(1).to_string(),
-            "-i".into(),
-            "pipe:0".into(),
-            "-probesize".into(),
-            "32".into(),
-            "-analyzeduration".into(),
-            "0".into(),
-            "-f".into(),
+    let no_probe = || ["-probesize".to_string(), "32".into(), "-analyzeduration".into(), "0".into()];
+    a.extend(no_probe());
+    a.extend([
+        "-f".to_string(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "-s".into(),
+        format!("{}x{}", video.output_width, video.output_height),
+        "-framerate".into(),
+        video.fps.max(1).to_string(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+    for url in audio_urls {
+        a.extend(no_probe());
+        a.extend([
+            "-f".to_string(),
             "f32le".into(),
             "-ar".into(),
             audio.sample_rate.to_string(),
             "-ac".into(),
             audio.channels.to_string(),
             "-i".into(),
-            audio_url.to_string(),
-            "-map".into(),
-            "0:v:0".into(),
-            "-map".into(),
-            "1:a:0".into(),
-        ],
-    );
+            url.clone(),
+        ]);
+    }
+    a.extend(["-map".to_string(), "0:v:0".into()]);
+    for i in 0..audio_urls.len() {
+        a.extend(["-map".to_string(), format!("{}:a:0", i + 1)]);
+    }
+    a
+}
+
+/// Per-track output metadata: a title for every named track (plus `handler_name`,
+/// which is what MP4/MOV players show), and with several tracks only the first one
+/// (the mix) is flagged default so players play the mix.
+pub(crate) fn audio_track_metadata_args(names: &[String], mp4_like: bool) -> Vec<String> {
+    let mut a = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        a.extend([format!("-metadata:s:a:{i}"), format!("title={name}")]);
+        if mp4_like {
+            a.extend([format!("-metadata:s:a:{i}"), format!("handler_name={name}")]);
+        }
+    }
+    if names.len() > 1 {
+        for i in 0..names.len() {
+            a.extend([format!("-disposition:a:{i}"), if i == 0 { "default".into() } else { "0".into() }]);
+        }
+    }
     a
 }
 
@@ -318,11 +340,53 @@ mod tests {
     #[test]
     fn inputs() {
         let v = VideoSettings { output_width: 320, output_height: 240, fps: 30, ..Default::default() };
-        let a = input_args(&v, AudioFormat::default(), "libx264", "tcp://127.0.0.1:5");
+        let a = input_args(&v, AudioFormat::default(), "libx264", &["tcp://127.0.0.1:5".into()]);
         assert!(has_pair(&a, "-s", "320x240"));
         assert!(has_pair(&a, "-i", "pipe:0"));
         assert!(has_pair(&a, "-i", "tcp://127.0.0.1:5"));
         assert!(has_pair(&a, "-ar", "48000"));
         assert!(has_pair(&a, "-ac", "2"));
+        assert!(has_pair(&a, "-map", "1:a:0"));
+        assert!(!has_pair(&a, "-map", "2:a:0"));
+    }
+
+    #[test]
+    fn multi_track_inputs() {
+        let v = VideoSettings { output_width: 320, output_height: 240, fps: 30, ..Default::default() };
+        let urls: Vec<String> = (1..=3).map(|p| format!("tcp://127.0.0.1:{p}")).collect();
+        let a = input_args(&v, AudioFormat::default(), "libx264", &urls);
+        // Every input (video + 3 audio) gets the no-probe options right before it.
+        assert_eq!(a.iter().filter(|s| *s == "-probesize").count(), 4);
+        assert_eq!(a.iter().filter(|s| *s == "-analyzeduration").count(), 4);
+        for (i, u) in urls.iter().enumerate() {
+            let pos = a.iter().position(|s| s == u).unwrap();
+            assert_eq!(a[pos - 1], "-i");
+            assert!(a[..pos].ends_with(&[
+                "-probesize".into(), "32".into(), "-analyzeduration".into(), "0".into(),
+                "-f".into(), "f32le".into(), "-ar".into(), "48000".into(), "-ac".into(), "2".into(), "-i".into(),
+            ]));
+            assert!(has_pair(&a, "-map", &format!("{}:a:0", i + 1)));
+        }
+        let maps: Vec<&String> = a.windows(2).filter(|w| w[0] == "-map").map(|w| &w[1]).collect();
+        assert_eq!(maps, ["0:v:0", "1:a:0", "2:a:0", "3:a:0"]);
+    }
+
+    #[test]
+    fn track_metadata() {
+        let names: Vec<String> = ["Mix", "Mic", "Spotify"].iter().map(|s| s.to_string()).collect();
+        let m = audio_track_metadata_args(&names, false);
+        assert!(has_pair(&m, "-metadata:s:a:0", "title=Mix"));
+        assert!(has_pair(&m, "-metadata:s:a:2", "title=Spotify"));
+        assert!(!m.iter().any(|s| s.starts_with("handler_name")));
+        assert!(has_pair(&m, "-disposition:a:0", "default"));
+        assert!(has_pair(&m, "-disposition:a:1", "0"));
+        assert!(has_pair(&m, "-disposition:a:2", "0"));
+        let m = audio_track_metadata_args(&names, true);
+        assert!(has_pair(&m, "-metadata:s:a:1", "handler_name=Mic"));
+        // A single track gets its title but no disposition changes; none => nothing.
+        let one = audio_track_metadata_args(&names[..1], true);
+        assert!(has_pair(&one, "-metadata:s:a:0", "title=Mix"));
+        assert!(!one.iter().any(|s| s.starts_with("-disposition")));
+        assert!(audio_track_metadata_args(&[], true).is_empty());
     }
 }

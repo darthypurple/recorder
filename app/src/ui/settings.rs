@@ -328,6 +328,26 @@ impl RecorderApp {
                     .small(),
             );
         }
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut r.separate_audio_tracks,
+            "Separate audio track per source (track 1 = full mix)",
+        );
+        ui.indent("multitrack_note", |ui| {
+            let note = if crate::engine::supports_multitrack(r.container) {
+                "Each audio source (mic, desktop audio, music, ...) is recorded to its own named \
+                 track so you can edit it separately afterwards. MP4/MKV/MOV keep all tracks; \
+                 many players only play track 1."
+            } else {
+                "FLV holds only one audio track: choose MKV, MP4 or MOV to keep all tracks."
+            };
+            let color = if r.separate_audio_tracks && !crate::engine::supports_multitrack(r.container) {
+                theme::WARN
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.label(RichText::new(note).color(color).small());
+        });
         ui.add_space(10.0);
         ui.heading("Recording encoder");
         self.encoder_editor(ui, "rec_enc", &mut dlg.draft.recording.encoder, false);

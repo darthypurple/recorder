@@ -32,10 +32,14 @@ an egui interface, and encodes with `ffmpeg`.
   `ffmpeg` provides. Rate control is CBR, VBR or constant quality, and you can
   set the preset, keyframe interval and audio bitrate. Recordings can be paused
   and resumed.
+- **Fast GPU recording (Windows, NVIDIA):** when the scene is one whole screen
+  recorded at full size with an NVENC encoder, the graphics card captures and
+  encodes it directly, so games lose almost no FPS. Anything else uses the
+  normal path. It can be turned off in Settings → Recording.
 - **Streaming** over RTMP(S) or SRT. There are presets for Twitch, YouTube,
   Kick and Facebook, or you can enter a custom server.
-- **Replay buffer:** keeps the last N seconds in memory. "Save Replay" writes
-  them to disk.
+- **Replay buffer:** keeps the last N seconds in short temporary files. "Save
+  Replay" joins them into one recording.
 - **Screenshots** of the program output (PNG).
 - **Music integration:** shows the current track from Spotify (linked account)
   or from any system media player. That includes YouTube Music in a browser or

@@ -1,4 +1,6 @@
-//! Windows screen/window capture via `xcap` (polling, ~60 fps).
+//! Windows screen and window capture. Screens use our own paced DXGI Desktop
+//! Duplication (`dxgi_dup`), falling back to `xcap`'s for screens it can't
+//! read (HDR, rotated) and to GDI copies; windows are copied with `xcap`.
 
 use std::time::{Duration, Instant};
 
@@ -205,9 +207,6 @@ pub fn create_display(
     monitor: Option<&str>,
     show_cursor: bool,
 ) -> anyhow::Result<Box<dyn VideoSource>> {
-    if show_cursor {
-        log::debug!("cursor capture is not supported by the Windows capture backend");
-    }
     let id = monitor
         .filter(|m| *m != crate::PORTAL_DEVICE_ID)
         .map(str::to_owned);
@@ -225,8 +224,11 @@ pub fn create_display(
             // xcap's (which copies every screen update) handles rotated and
             // HDR screens.
             let handle = find_monitor(id.as_deref()).ok().and_then(|m| m.id().ok());
-            if handle.is_some_and(|h| crate::dxgi_dup::stream(&ctx, h, 60)) {
+            if handle.is_some_and(|h| crate::dxgi_dup::stream(&ctx, h, 60, show_cursor)) {
                 return;
+            }
+            if show_cursor {
+                log::debug!("this screen capture can't show the mouse pointer");
             }
             if stream_display(&ctx, id.as_deref()) {
                 return;

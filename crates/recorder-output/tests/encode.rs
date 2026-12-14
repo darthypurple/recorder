@@ -421,8 +421,16 @@ fn video_info(path: &Path) -> String {
     ffprobe(path, &["-select_streams", "v", "-show_entries", "stream=codec_name,width,height,color_range,color_space", "-of", "csv=p=0"])
 }
 
+/// Screen captures running at once (with a game on screen, say) can starve
+/// each other of frames: these tests take turns.
+fn one_screen_capture_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn desktop_capture_records_the_screen() {
+    let _turn = one_screen_capture_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("desktop.mp4");
     let Some(cfg) = desktop_config(&path, Container::Mp4) else { return };
@@ -440,6 +448,7 @@ fn desktop_capture_records_the_screen() {
 
 #[test]
 fn desktop_capture_pause_joins_parts() {
+    let _turn = one_screen_capture_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("paused.mkv");
     let Some(mut cfg) = desktop_config(&path, Container::Mkv) else { return };
@@ -468,6 +477,7 @@ fn desktop_capture_pause_joins_parts() {
 
 #[test]
 fn desktop_capture_replay_buffer() {
+    let _turn = one_screen_capture_at_a_time();
     let dir = tempfile::tempdir().unwrap();
     let Some(cfg) = desktop_config(&dir.path().join("x"), Container::Mkv) else { return };
     let rb = ReplayBuffer::start(cfg, 4).unwrap();

@@ -21,7 +21,10 @@ pub fn run(shared: Arc<Shared>, rx: Receiver<Command>) {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name("engine-audio".into())
-            .spawn(move || audio::run(shared))
+            .spawn(move || {
+                crate::priority::audio_thread();
+                audio::run(shared)
+            })
             .expect("spawn audio thread")
     };
 

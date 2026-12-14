@@ -52,3 +52,25 @@ pub fn window_hidden(frame: &eframe::Frame) -> Option<bool> {
 pub fn window_hidden(_frame: &eframe::Frame) -> Option<bool> {
     None
 }
+
+/// Whether the app's window (or one of its dialogs) is the one the user is
+/// using. None when it can't be told.
+#[cfg(windows)]
+pub fn window_focused(frame: &eframe::Frame) -> Option<bool> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOTOWNER};
+
+    let RawWindowHandle::Win32(h) = frame.window_handle().ok()?.as_raw() else { return None };
+    let ours = h.hwnd.get() as HWND;
+    // SAFETY: read-only queries on window handles.
+    unsafe {
+        let front = GetForegroundWindow();
+        Some(!front.is_null() && (front == ours || GetAncestor(front, GA_ROOTOWNER) == ours))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_focused(_frame: &eframe::Frame) -> Option<bool> {
+    None
+}

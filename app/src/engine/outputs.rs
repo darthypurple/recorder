@@ -470,7 +470,7 @@ pub fn screenshot(shared: &Shared) {
     let settings = shared.settings.read().clone();
     // While the window is hidden nothing may be drawing: wake the capture and
     // wait for a fresh picture.
-    let idle = !shared.frames_wanted();
+    let idle = shared.frames_wanted() != super::Want::Every;
     let before = shared.frames.lock().serial;
     shared.want_frames(std::time::Duration::from_secs(2));
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);

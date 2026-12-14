@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use recorder_compositor::{scale_frame, Compositor};
 use recorder_core::{Scene, SceneCollection, SceneId, SourceId, TransitionKind, VideoFrame};
 
-use super::{sleep_until, Shared};
+use super::{sleep_until, Shared, Want, BACKGROUND_PREVIEW_FPS};
 
 struct ActiveTransition {
     from: SceneId,
@@ -137,7 +137,14 @@ pub fn run(shared: Arc<Shared>) {
         // Nobody needs a picture (the window is hidden and every output captures
         // on the graphics card, or nothing records): skip capturing and drawing.
         // Sources stop capturing when they're not asked for frames.
-        if !shared.frames_wanted() {
+        // A preview in a window without focus (a game is being played) is
+        // drawn a few times a second unless an output takes every frame.
+        let skip = match shared.frames_wanted() {
+            Want::None => true,
+            Want::Preview => !k.is_multiple_of(u64::from((fps / BACKGROUND_PREVIEW_FPS).max(1))),
+            Want::Every => false,
+        };
+        if skip {
             k += 1;
             continue;
         }

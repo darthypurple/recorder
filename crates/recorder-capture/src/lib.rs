@@ -16,6 +16,8 @@ mod text;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
+mod dxgi_dup;
+#[cfg(windows)]
 mod windows_cap;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -190,6 +192,8 @@ pub(crate) struct ThreadCtx {
     pub start: Instant,
     /// When a frame was last asked for (ms after `start`).
     pub read_at: Arc<AtomicU64>,
+    /// When the newest frame was published (ms after `start`).
+    pub published_at: Arc<AtomicU64>,
 }
 
 /// A capture that nobody has asked for a frame for this long may stop
@@ -209,13 +213,23 @@ impl ThreadCtx {
         now.saturating_sub(self.read_at.load(Ordering::Relaxed)) < IDLE_AFTER_MS
     }
 
+    /// Whether the newest frame has been asked for since it was published.
+    /// Captures that cost much per frame take the next one only then, so they
+    /// run no faster than whoever uses them.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn frame_taken(&self) -> bool {
+        self.read_at.load(Ordering::Relaxed) >= self.published_at.load(Ordering::Relaxed)
+    }
+
     /// Publish a packed RGBA frame.
     pub fn publish(&self, width: u32, height: u32, data: Vec<u8>) {
         if width == 0 || height == 0 || data.len() != (width as usize) * (height as usize) * 4 {
             return;
         }
-        let frame = VideoFrame::new(width, height, data, self.start.elapsed());
+        let now = self.start.elapsed();
+        let frame = VideoFrame::new(width, height, data, now);
         *self.slot.lock() = Some(frame);
+        self.published_at.store(now.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Sleep up to `dur`, waking early if the source is stopped. Returns
@@ -257,6 +271,7 @@ impl ThreadedSource {
             stop: Arc::new(AtomicBool::new(false)),
             start: Instant::now(),
             read_at: Arc::new(AtomicU64::new(0)),
+            published_at: Arc::new(AtomicU64::new(0)),
         };
         let thread_ctx = ctx.clone();
         let handle = std::thread::Builder::new()

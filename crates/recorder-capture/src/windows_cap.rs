@@ -221,6 +221,13 @@ pub fn create_display(
             // straight from the compositor, including GPU-drawn games and
             // video. Per-frame GDI copies (below) can catch those mid-update
             // or black, which made the preview flicker.
+            // Our own paced duplication copies only the frames used;
+            // xcap's (which copies every screen update) handles rotated and
+            // HDR screens.
+            let handle = find_monitor(id.as_deref()).ok().and_then(|m| m.id().ok());
+            if handle.is_some_and(|h| crate::dxgi_dup::stream(&ctx, h, 60)) {
+                return;
+            }
             if stream_display(&ctx, id.as_deref()) {
                 return;
             }

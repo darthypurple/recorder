@@ -5,6 +5,7 @@
 
 mod engine;
 mod persistence;
+mod priority;
 mod ui;
 
 fn main() -> eframe::Result {
@@ -18,6 +19,7 @@ fn main() -> eframe::Result {
         env!("CARGO_PKG_VERSION"),
         persistence::config_dir().display()
     );
+    priority::below_games();
     let workers = recorder_compositor::limit_worker_threads();
     log::info!("compositor uses {workers} worker threads");
     // Find out now (it takes a moment) whether recordings can convert colours

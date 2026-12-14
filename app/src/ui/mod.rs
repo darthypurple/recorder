@@ -100,6 +100,7 @@ pub struct RecorderApp {
     picture_changed: Option<Instant>,
     /// The window was minimized or covered last frame (for logging changes).
     was_hidden: bool,
+    was_focused: bool,
     pub art_textures: HashMap<String, (String, TextureHandle)>,
 
     // Dialogs & panels.
@@ -187,6 +188,7 @@ impl RecorderApp {
             tex_serial: 0,
             picture_changed: None,
             was_hidden: false,
+            was_focused: true,
             art_textures: HashMap::new(),
             properties: None,
             settings_dialog: None,
@@ -435,7 +437,7 @@ impl RecorderApp {
         let fps = self.settings.video.fps.clamp(1, 120) as f64;
         let per_sec = if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
             2.0
-        } else if !self.preview_visible(ctx) {
+        } else if !self.preview_visible(ctx) || !self.was_focused {
             10.0
         } else if self.picture_changed.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
             fps
@@ -1061,8 +1063,16 @@ impl eframe::App for RecorderApp {
             log::debug!("window {}", if hidden { "hidden" } else { "shown" });
             self.was_hidden = hidden;
         }
+        // Without focus (a game on another monitor, say) the preview is drawn
+        // a few times a second, leaving the computer to the game.
+        let focused = visibility::window_focused(frame)
+            .unwrap_or_else(|| ctx.input(|i| i.viewport().focused.unwrap_or(true)));
+        if focused != self.was_focused {
+            log::debug!("window {}", if focused { "focused" } else { "in the background" });
+            self.was_focused = focused;
+        }
         if !hidden {
-            self.engine.want_frames();
+            self.engine.want_frames(focused);
         }
         self.handle_close_request(&ctx);
         self.handle_hotkeys(&ctx);

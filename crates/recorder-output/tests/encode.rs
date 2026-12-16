@@ -413,7 +413,7 @@ fn desktop_config(path: &Path, container: Container) -> Option<OutputConfig> {
         output_height: out.height,
         fps: FPS,
     };
-    cfg.video_input = VideoInput::Desktop { output_index: out.index, show_cursor: true };
+    cfg.video_input = VideoInput::Desktop { output_index: out.index, monitor: out.monitor, show_cursor: true };
     Some(cfg)
 }
 
@@ -476,7 +476,10 @@ fn desktop_capture_records_smaller_than_the_screen() {
     assert!(out.stats().error.is_none(), "{:?}", out.stats().error);
     out.stop().unwrap();
     assert_eq!(video_info(&path), format!("h264,{w},{h},tv,smpte170m"));
-    check_media(&path, 3.0, 0.4);
+    // Windows Graphics Capture sends its first picture when the screen next
+    // changes, which on a still test screen can take up to a second (a game
+    // changes it every frame). The recording starts with that picture.
+    check_media(&path, 2.6, 0.7);
 }
 
 #[test]
@@ -486,7 +489,9 @@ fn desktop_capture_replay_buffer_smaller_than_the_screen() {
     let Some(cfg) = resized_desktop_config(&dir.path().join("x"), Container::Mkv) else { return };
     let (w, h) = (cfg.video.output_width, cfg.video.output_height);
     let rb = ReplayBuffer::start(cfg, 4).unwrap();
-    feed(5.0, |_| {}, |a| rb.push_audio(a));
+    // A second longer than the full-size test: the first picture can take
+    // that long on a still screen (see `desktop_capture_records_smaller_than_the_screen`).
+    feed(6.0, |_| {}, |a| rb.push_audio(a));
     let path = dir.path().join("replay.mp4");
     rb.save(&path).unwrap();
     rb.stop().unwrap();

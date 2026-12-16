@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn gpu_capture_falls_back_to_the_compositor() {
-        let gpu = VideoInput::Desktop { output_index: 0, show_cursor: true };
+        let gpu = VideoInput::Desktop { output_index: 0, monitor: 0, show_cursor: true };
         let tried = RefCell::new(Vec::new());
         let start = |c: OutputConfig| {
             tried.borrow_mut().push(c.video_input);

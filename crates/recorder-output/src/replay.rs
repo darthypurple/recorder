@@ -62,7 +62,7 @@ impl ReplayBuffer {
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let pattern = dir.join("seg%08d.ts").to_string_lossy().into_owned();
 
-        let frames = args::Frames::of(&cfg.video, &cfg.video_input);
+        let frames = args::Frames::choose(&cfg.video, &cfg.video_input);
         let desktop = frames.desktop();
         if desktop && !codec.ends_with("_nvenc") {
             let _ = fs::remove_dir_all(&dir);
@@ -70,7 +70,7 @@ impl ReplayBuffer {
         }
         let tracks = cfg.audio_tracks.clone();
         let pipe = Pipeline::spawn(&cfg.video, cfg.audio, tracks.len(), desktop, |audio_urls| {
-            let mut a = args::input_args(&cfg.video, &cfg.video_input, cfg.audio, codec, audio_urls);
+            let mut a = args::input_args(&cfg.video, &cfg.video_input, frames, cfg.audio, codec, audio_urls);
             a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, Purpose::Replay, frames));
             a.extend(args::audio_args(&cfg.encoder));
             a.extend(

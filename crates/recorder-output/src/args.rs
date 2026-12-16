@@ -90,11 +90,34 @@ pub(crate) fn desktop_resize_device_args() -> [String; 4] {
     ["-init_hw_device".into(), format!("cuda={CUDA_DEVICE}"), "-filter_hw_device".into(), CUDA_DEVICE.into()]
 }
 
+/// Windows Graphics Capture of monitor output `index` (as `ddagrab` numbers
+/// them), resized to `width`x`height` by Windows on the graphics card as it is
+/// captured, so the smaller picture goes to NVENC without a copy. It captures
+/// up to twice `fps` and the output filter keeps exactly `fps`, so a frame
+/// that arrives a little late doesn't become a repeated one.
+/// `monitor` is its Windows handle (HMONITOR); 0 picks it by number instead.
+pub(crate) fn wgc_capture_source(index: u32, monitor: u64, fps: u32, show_cursor: bool, width: u32, height: u32) -> String {
+    let monitor = if monitor != 0 { format!("hmonitor={monitor}") } else { format!("monitor_idx={index}") };
+    let fps = fps.max(1);
+    format!(
+        "gfxcapture={monitor}:max_framerate={}:capture_cursor={}:width={width}:height={height}:resize_mode=scale:scale_mode=bicubic",
+        (fps * 2).min(240),
+        u8::from(show_cursor)
+    )
+}
+
+/// NVENC's filter for [`wgc_capture_source`] frames: a steady `fps`, labelled
+/// with the colours NVENC converts them to.
+pub(crate) fn wgc_filter(fps: u32) -> String {
+    format!("fps={},{BT601_LABELS}", fps.max(1))
+}
+
 /// Shrinks a screen captured on the graphics card to `width`x`height` and turns
 /// it into video colours on the graphics card (CUDA). ffmpeg's Direct3D
 /// resize (`scale_d3d11`) cannot create its pictures here, so each frame is
 /// copied once to memory and straight back onto the card for CUDA; the CPU
 /// does no per-pixel work, which keeps this far cheaper than the compositor.
+/// Used where Windows Graphics Capture isn't available.
 pub(crate) fn desktop_resize_filter(width: u32, height: u32) -> String {
     format!("hwdownload,format=bgra,hwupload,scale_cuda={width}:{height}:format=nv12:interp_algo=lanczos,{BT601_LABELS}")
 }
@@ -106,19 +129,32 @@ pub(crate) enum Frames {
     Piped,
     /// ffmpeg's own GPU screen capture, at the screen's size.
     Desktop,
-    /// ffmpeg's own GPU screen capture, shrunk on the graphics card to this size.
+    /// ffmpeg's own GPU screen capture, shrunk on the graphics card (CUDA) to this size.
     DesktopResized(u32, u32),
+    /// Windows Graphics Capture of the screen, resized to this size as it is
+    /// captured. Preferred for smaller recordings: it takes the least from a game.
+    DesktopWgc(u32, u32),
 }
 
 impl Frames {
-    pub(crate) fn of(video: &VideoSettings, input: &VideoInput) -> Self {
+    /// `wgc`: whether Windows Graphics Capture works here ([`crate::wgc_resize_works`]).
+    pub(crate) fn of(video: &VideoSettings, input: &VideoInput, wgc: bool) -> Self {
+        let size = (video.output_width, video.output_height);
         match input {
             VideoInput::Frames => Frames::Piped,
-            VideoInput::Desktop { .. } if (video.base_width, video.base_height) == (video.output_width, video.output_height) => {
-                Frames::Desktop
-            }
-            VideoInput::Desktop { .. } => Frames::DesktopResized(video.output_width, video.output_height),
+            VideoInput::Desktop { .. } if (video.base_width, video.base_height) == size => Frames::Desktop,
+            VideoInput::Desktop { .. } if wgc => Frames::DesktopWgc(size.0, size.1),
+            VideoInput::Desktop { .. } => Frames::DesktopResized(size.0, size.1),
         }
+    }
+
+    /// [`Frames::of`], testing for Windows Graphics Capture only when the
+    /// recording would use it (a screen recorded smaller than it is), so other
+    /// recordings never wait for that test.
+    pub(crate) fn choose(video: &VideoSettings, input: &VideoInput) -> Self {
+        let resized = matches!(input, VideoInput::Desktop { .. })
+            && (video.base_width, video.base_height) != (video.output_width, video.output_height);
+        Self::of(video, input, resized && crate::wgc_resize_works())
     }
 
     pub(crate) fn desktop(self) -> bool {
@@ -184,6 +220,7 @@ pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: 
                 Frames::Piped => push(nvenc_input_args(crate::gpu_colour_conversion())),
                 Frames::Desktop => push(DESKTOP_NVENC_ARGS),
                 Frames::DesktopResized(w, h) => push(&["-vf", &desktop_resize_filter(w, h)]),
+                Frames::DesktopWgc(..) => push(&["-vf", &wgc_filter(fps)]),
             }
         }
         c if c.ends_with("_qsv") => {
@@ -271,6 +308,7 @@ pub(crate) fn stream_muxer_args(url: &str) -> Vec<String> {
 pub(crate) fn input_args(
     video: &VideoSettings,
     input: &VideoInput,
+    frames: Frames,
     audio: AudioFormat,
     codec: &str,
     audio_urls: &[String],
@@ -313,11 +351,15 @@ pub(crate) fn input_args(
                 "pipe:0".into(),
             ]);
         }
-        VideoInput::Desktop { output_index, show_cursor } => {
-            if matches!(Frames::of(video, input), Frames::DesktopResized(..)) {
-                a.extend(desktop_resize_device_args());
-            }
-            let src = desktop_capture_source(*output_index, video.fps, *show_cursor);
+        VideoInput::Desktop { output_index, monitor, show_cursor } => {
+            let src = match frames {
+                Frames::DesktopWgc(w, h) => wgc_capture_source(*output_index, *monitor, video.fps, *show_cursor, w, h),
+                Frames::DesktopResized(..) => {
+                    a.extend(desktop_resize_device_args());
+                    desktop_capture_source(*output_index, video.fps, *show_cursor)
+                }
+                _ => desktop_capture_source(*output_index, video.fps, *show_cursor),
+            };
             a.extend(["-f".to_string(), "lavfi".into(), "-i".into(), src]);
         }
     }
@@ -427,8 +469,8 @@ mod tests {
     #[test]
     fn desktop_capture_input() {
         let v = VideoSettings { output_width: 1920, output_height: 1080, fps: 60, ..Default::default() };
-        let input = VideoInput::Desktop { output_index: 1, show_cursor: true };
-        let a = input_args(&v, &input, AudioFormat::default(), "h264_nvenc", &["tcp://127.0.0.1:5".into()]);
+        let input = VideoInput::Desktop { output_index: 1, monitor: 0, show_cursor: true };
+        let a = input_args(&v, &input, Frames::of(&v, &input, false), AudioFormat::default(), "h264_nvenc", &["tcp://127.0.0.1:5".into()]);
         assert!(has_pair(&a, "-f", "lavfi"));
         assert!(has_pair(&a, "-i", "ddagrab=output_idx=1:framerate=60:draw_mouse=1"));
         assert!(!a.iter().any(|x| x == "pipe:0"), "nothing is piped in");
@@ -450,22 +492,33 @@ mod tests {
             output_height: 720,
             fps: 60,
         };
-        let input = VideoInput::Desktop { output_index: 0, show_cursor: true };
-        assert_eq!(Frames::of(&v, &input), Frames::DesktopResized(1280, 720));
-        assert_eq!(Frames::of(&v, &VideoInput::Frames), Frames::Piped);
+        let input = VideoInput::Desktop { output_index: 0, monitor: 65537, show_cursor: true };
+        assert_eq!(Frames::of(&v, &input, false), Frames::DesktopResized(1280, 720));
+        assert_eq!(Frames::of(&v, &VideoInput::Frames, true), Frames::Piped);
         let full = VideoSettings { output_width: 1920, output_height: 1080, ..v.clone() };
-        assert_eq!(Frames::of(&full, &input), Frames::Desktop);
+        assert_eq!(Frames::of(&full, &input, true), Frames::Desktop);
 
-        let a = input_args(&v, &input, AudioFormat::default(), "h264_nvenc", &[]);
+        let a = input_args(&v, &input, Frames::of(&v, &input, false), AudioFormat::default(), "h264_nvenc", &[]);
         let dev = a.iter().position(|x| x == "-init_hw_device").expect("a CUDA device");
         assert!(dev < a.iter().position(|x| x == "-i").unwrap(), "the device comes before the input");
         assert!(has_pair(&a, "-filter_hw_device", CUDA_DEVICE));
-        assert!(!input_args(&full, &input, AudioFormat::default(), "h264_nvenc", &[]).iter().any(|x| x == "-init_hw_device"));
+        assert!(!input_args(&full, &input, Frames::Desktop, AudioFormat::default(), "h264_nvenc", &[]).iter().any(|x| x == "-init_hw_device"));
 
         let n = video_args(&EncoderSettings::default(), "h264_nvenc", 60, Purpose::Record, Frames::DesktopResized(1280, 720));
         let vf = &n[n.iter().position(|x| x == "-vf").unwrap() + 1];
         assert!(vf.starts_with("hwdownload,format=bgra,hwupload,scale_cuda=1280:720:format=nv12"), "{vf}");
         assert!(vf.ends_with(BT601_LABELS), "labelled as the colours it holds: {vf}");
+
+        // With Windows Graphics Capture, Windows resizes as it captures.
+        let wgc = Frames::of(&v, &input, true);
+        assert_eq!(wgc, Frames::DesktopWgc(1280, 720));
+        let a = input_args(&v, &input, wgc, AudioFormat::default(), "h264_nvenc", &[]);
+        let src = &a[a.iter().position(|x| x == "-i").unwrap() + 1];
+        assert!(src.starts_with("gfxcapture=hmonitor=65537:"), "{src}");
+        assert!(src.contains(":max_framerate=120:capture_cursor=1:width=1280:height=720:resize_mode=scale"), "{src}");
+        assert!(!a.iter().any(|x| x == "-init_hw_device"), "no CUDA device: {a:?}");
+        let n = video_args(&EncoderSettings::default(), "h264_nvenc", 60, Purpose::Record, wgc);
+        assert!(has_pair(&n, "-vf", &format!("fps=60,{BT601_LABELS}")), "{n:?}");
     }
 
     #[test]
@@ -484,7 +537,7 @@ mod tests {
     #[test]
     fn inputs() {
         let v = VideoSettings { output_width: 320, output_height: 240, fps: 30, ..Default::default() };
-        let a = input_args(&v, &VideoInput::Frames, AudioFormat::default(), "libx264", &["tcp://127.0.0.1:5".into()]);
+        let a = input_args(&v, &VideoInput::Frames, Frames::Piped, AudioFormat::default(), "libx264", &["tcp://127.0.0.1:5".into()]);
         assert!(has_pair(&a, "-s", "320x240"));
         assert!(has_pair(&a, "-i", "pipe:0"));
         assert!(has_pair(&a, "-i", "tcp://127.0.0.1:5"));
@@ -498,7 +551,7 @@ mod tests {
     fn multi_track_inputs() {
         let v = VideoSettings { output_width: 320, output_height: 240, fps: 30, ..Default::default() };
         let urls: Vec<String> = (1..=3).map(|p| format!("tcp://127.0.0.1:{p}")).collect();
-        let a = input_args(&v, &VideoInput::Frames, AudioFormat::default(), "libx264", &urls);
+        let a = input_args(&v, &VideoInput::Frames, Frames::Piped, AudioFormat::default(), "libx264", &urls);
         // Every input (video + 3 audio) gets the no-probe options right before it.
         assert_eq!(a.iter().filter(|s| *s == "-probesize").count(), 4);
         assert_eq!(a.iter().filter(|s| *s == "-analyzeduration").count(), 4);

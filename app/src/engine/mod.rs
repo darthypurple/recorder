@@ -317,21 +317,15 @@ impl Drop for Engine {
     }
 }
 
-/// Sleeps until `deadline` with sub-millisecond precision (coarse sleep, then spin).
+/// Sleeps until `deadline`. The standard sleep wakes within about half a
+/// millisecond (a high-resolution timer on Windows), which audio ticks and
+/// video frames don't notice. It never spins: the audio thread runs at the
+/// highest priority, and spinning there took about a tenth of a core away
+/// from a game even with nothing recording.
 pub(crate) fn sleep_until(deadline: Instant) {
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let left = deadline - now;
-        if left > Duration::from_millis(2) {
-            std::thread::sleep(left - Duration::from_millis(1));
-        } else if left > Duration::from_micros(200) {
-            std::thread::yield_now();
-        } else {
-            std::hint::spin_loop();
-        }
+    let now = Instant::now();
+    if deadline > now {
+        std::thread::sleep(deadline - now);
     }
 }
 

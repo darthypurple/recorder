@@ -179,6 +179,14 @@ pub fn app_capture(app: &str, fmt: AudioFormat) -> anyhow::Result<Box<dyn AudioS
         let stop = stop.clone();
         std::thread::Builder::new().name("app-audio".into()).spawn(move || {
             let _ = wasapi::initialize_mta();
+            // Ahead of the game whose sound this records: a late read loses sound.
+            // SAFETY: changes the calling thread's own priority.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+                if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL).is_err() {
+                    log::debug!("app audio: could not raise the capture thread's priority");
+                }
+            }
             let mut last_attempt: Option<Instant> = None;
             let mut logged_absent = false;
             while !stop.load(Ordering::Relaxed) {

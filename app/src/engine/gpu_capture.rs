@@ -66,7 +66,7 @@ fn whole_monitor(
     }
     let out = gpu_output(monitor.as_deref())?;
     ((out.width, out.height) == canvas)
-        .then_some(VideoInput::Desktop { output_index: out.index, show_cursor: *show_cursor })
+        .then_some(VideoInput::Desktop { output_index: out.index, monitor: out.monitor, show_cursor: *show_cursor })
 }
 
 #[cfg(test)]
@@ -76,8 +76,8 @@ mod tests {
 
     fn monitor(m: Option<&str>) -> Option<GpuOutput> {
         match m {
-            None | Some("main") => Some(GpuOutput { index: 0, width: 1920, height: 1080 }),
-            Some("side") => Some(GpuOutput { index: 1, width: 2560, height: 1440 }),
+            None | Some("main") => Some(GpuOutput { index: 0, monitor: 0, width: 1920, height: 1080 }),
+            Some("side") => Some(GpuOutput { index: 1, monitor: 0, width: 2560, height: 1440 }),
             _ => None,
         }
     }
@@ -101,7 +101,7 @@ mod tests {
     }
 
     const HD: (u32, u32) = (1920, 1080);
-    const DESKTOP0: Option<VideoInput> = Some(VideoInput::Desktop { output_index: 0, show_cursor: true });
+    const DESKTOP0: Option<VideoInput> = Some(VideoInput::Desktop { output_index: 0, monitor: 0, show_cursor: true });
 
     #[test]
     fn one_whole_monitor_is_captured_on_the_gpu() {
@@ -114,7 +114,7 @@ mod tests {
         assert_eq!(whole_monitor(&c, HD, monitor), DESKTOP0);
         // The cursor setting is passed on.
         c.sources[0].kind = SourceKind::Display { monitor: None, show_cursor: false };
-        assert_eq!(whole_monitor(&c, HD, monitor), Some(VideoInput::Desktop { output_index: 0, show_cursor: false }));
+        assert_eq!(whole_monitor(&c, HD, monitor), Some(VideoInput::Desktop { output_index: 0, monitor: 0, show_cursor: false }));
     }
 
     #[test]
@@ -132,7 +132,7 @@ mod tests {
     fn second_monitor_uses_its_own_output() {
         let mut c = SceneCollection::default();
         add(&mut c, display(Some("side")));
-        assert_eq!(whole_monitor(&c, (2560, 1440), monitor), Some(VideoInput::Desktop { output_index: 1, show_cursor: true }));
+        assert_eq!(whole_monitor(&c, (2560, 1440), monitor), Some(VideoInput::Desktop { output_index: 1, monitor: 0, show_cursor: true }));
         assert_eq!(whole_monitor(&c, HD, monitor), None, "canvas is not the monitor's size");
         c.sources[0].kind = display(Some("unplugged"));
         assert_eq!(whole_monitor(&c, HD, monitor), None);

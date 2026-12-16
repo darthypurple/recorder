@@ -303,6 +303,7 @@ pub fn gpu_output(monitor: Option<&str>) -> Option<crate::GpuOutput> {
                 let r = desc.DesktopCoordinates;
                 return Some(crate::GpuOutput {
                     index,
+                    monitor: desc.Monitor.0 as usize as u64,
                     width: (r.right - r.left).max(0) as u32,
                     height: (r.bottom - r.top).max(0) as u32,
                 });

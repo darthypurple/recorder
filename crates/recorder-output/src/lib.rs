@@ -55,7 +55,9 @@ pub enum VideoInput {
     /// graphics card (check [`desktop_resize_works`]). `output_index` is the monitor's output on the
     /// default graphics adapter (see `recorder_capture::gpu_output`). Check
     /// [`desktop_capture_works`] first.
-    Desktop { output_index: u32, show_cursor: bool },
+    /// `monitor` is that monitor's Windows handle (HMONITOR), used when Windows
+    /// Graphics Capture records it at a smaller size; 0 when unknown.
+    Desktop { output_index: u32, monitor: u64, show_cursor: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +135,7 @@ impl Plan {
     }
 
     fn frames(&self) -> args::Frames {
-        args::Frames::of(&self.cfg.video, &self.cfg.video_input)
+        args::Frames::choose(&self.cfg.video, &self.cfg.video_input)
     }
 
     /// Start ffmpeg writing to `file` (or to the stream URL).
@@ -157,7 +159,7 @@ impl Plan {
         };
         let frames = self.frames();
         Pipeline::spawn(&cfg.video, cfg.audio, self.names.len(), frames.desktop(), |audio_urls| {
-            let mut a = args::input_args(&cfg.video, &cfg.video_input, cfg.audio, codec, audio_urls);
+            let mut a = args::input_args(&cfg.video, &cfg.video_input, frames, cfg.audio, codec, audio_urls);
             a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose, frames));
             a.extend(args::audio_args(&cfg.encoder));
             a.extend(args::audio_track_metadata_args(&self.names, self.mp4_like));
@@ -540,10 +542,40 @@ pub fn desktop_capture_works() -> bool {
     })
 }
 
-/// Whether ffmpeg can also shrink that GPU screen capture on the graphics card
-/// (CUDA) for a recording smaller than the screen. Tested once, like
+/// Whether a recording smaller than the screen can still be captured and
+/// shrunk on the graphics card: with Windows Graphics Capture
+/// ([`wgc_resize_works`]), else with CUDA. Tested once, like
 /// [`desktop_capture_works`].
 pub fn desktop_resize_works() -> bool {
+    wgc_resize_works() || cuda_resize_works()
+}
+
+/// Whether ffmpeg's Windows Graphics Capture (`gfxcapture`) can capture the
+/// screen resized and hand it to NVENC. It takes less from a game than any
+/// other way here (Windows resizes the picture as it captures it).
+pub fn wgc_resize_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        if !cfg!(windows) || !ffmpeg_has("h264_nvenc") {
+            return false;
+        }
+        let mut cmd = pipeline::ffmpeg_command();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i"])
+            .arg(args::wgc_capture_source(0, 0, 30, false, 640, 360))
+            .args(["-frames:v", "3", "-vf"])
+            .arg(args::wgc_filter(30))
+            .args(["-c:v", "h264_nvenc", "-f", "null", "-"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let works = run_with_timeout(cmd, Duration::from_secs(10));
+        log::info!("Windows Graphics Capture at a smaller size {}", if works { "available" } else { "unavailable" });
+        works
+    })
+}
+
+/// Whether the DXGI screen capture can be shrunk with CUDA instead.
+fn cuda_resize_works() -> bool {
     static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WORKS.get_or_init(|| {
         if !desktop_capture_works() {

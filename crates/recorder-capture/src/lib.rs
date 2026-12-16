@@ -113,6 +113,8 @@ pub fn forget_screen_choice(id: recorder_core::SourceId) {
 pub struct GpuOutput {
     /// Output number on the default graphics adapter (ffmpeg `ddagrab`'s `output_idx`).
     pub index: u32,
+    /// The monitor's Windows handle (HMONITOR), for Windows Graphics Capture.
+    pub monitor: u64,
     pub width: u32,
     pub height: u32,
 }

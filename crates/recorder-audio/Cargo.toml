@@ -16,5 +16,9 @@ nnnoiseless = { version = "0.5", default-features = false }
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# "realtime": cpal's capture threads join Windows' audio scheduling class
+# (MMCSS). Without it they run at normal priority inside Hug UI's below-normal
+# process, and a CPU-heavy game starves them: Windows then drops sound.
+cpal = { version = "0.18.2", features = ["realtime"] }
 wasapi = "0.28.0"
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }

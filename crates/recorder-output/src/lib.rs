@@ -302,12 +302,59 @@ enum Running {
 /// One running ffmpeg encoder (recording or stream).
 pub struct Output {
     running: Running,
+    /// An MP4/MOV recording to turn into a seekable file once it is stopped.
+    seekable: Option<Seekable>,
+}
+
+/// A recorded MP4/MOV file. It is written fragmented, so a crash still leaves
+/// a playable file; but fragments carry no index of the whole video, and many
+/// players (Windows' own among them) then can't skip through it. Once the
+/// recording is stopped it is copied, without re-encoding, into an ordinary
+/// file with its index at the front.
+struct Seekable {
+    path: PathBuf,
+    container: Container,
+    codec: &'static str,
+}
+
+impl Seekable {
+    fn finalize(&self) -> Result<()> {
+        let ext = self.path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = self.path.with_extension(format!("indexing.{ext}"));
+        let fmt = if self.container == Container::Mov { "mov" } else { "mp4" };
+        let mut cmd = pipeline::ffmpeg_command();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"])
+            .arg(&self.path)
+            .args(["-map", "0", "-c", "copy", "-map_metadata", "0", "-movflags", "+faststart"]);
+        if self.codec.starts_with("hevc") || self.codec == "libx265" {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+        let out = cmd
+            .args(["-f", fmt])
+            .arg(&tmp)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context("failed to start ffmpeg to index the recording")?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        std::fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display()))
+    }
 }
 
 impl Output {
     pub fn start(cfg: OutputConfig) -> Result<Output> {
         let plan = Plan::new(cfg)?;
         let pipe = plan.spawn(None)?;
+        let seekable = match &plan.cfg.target {
+            OutputTarget::File(path) if matches!(plan.cfg.container, Container::Mp4 | Container::Mov) => Some(Seekable {
+                path: path.clone(),
+                container: plan.cfg.container,
+                codec: plan.codec,
+            }),
+            _ => None,
+        };
         let running = match &plan.cfg.target {
             OutputTarget::File(path) if plan.desktop() => Running::Desktop(Box::new(Mutex::new(Parts {
                 path: path.clone(),
@@ -320,7 +367,7 @@ impl Output {
             }))),
             _ => Running::Frames(pipe),
         };
-        Ok(Output { running })
+        Ok(Output { running, seekable })
     }
 
     /// Whether this output takes frames from `push_video` (false when ffmpeg
@@ -377,7 +424,15 @@ impl Output {
         match self.running {
             Running::Frames(mut p) => p.finish(),
             Running::Desktop(parts) => parts.into_inner().finish(),
+        }?;
+        if let Some(s) = &self.seekable {
+            // The fragmented file plays as it is: keep it if indexing fails.
+            match s.finalize() {
+                Ok(()) => log::info!("indexed {} for seeking", s.path.display()),
+                Err(e) => log::warn!("could not index {} for seeking; it plays, but may not skip: {e:#}", s.path.display()),
+            }
         }
+        Ok(())
     }
 }
 

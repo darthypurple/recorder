@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use recorder_core::{AudioBuffer, AudioFormat, Container, EncoderSettings, VideoEncoder, VideoFrame, VideoSettings};
 use recorder_output::{
-    best_encoder, desktop_capture_works, encoder_works, Output, OutputConfig, OutputTarget, ReplayBuffer, VideoInput,
+    best_encoder, desktop_capture_works, desktop_resize_works, encoder_works, Output, OutputConfig, OutputTarget, ReplayBuffer, VideoInput,
 };
 
 const W: u32 = 320;
@@ -444,6 +444,54 @@ fn desktop_capture_records_the_screen() {
     assert_eq!(video_info(&path), format!("h264,{w},{h},tv,smpte170m"));
     // Audio is aligned to when the capture started, so the two run the same length.
     check_media(&path, 3.0, 0.4);
+}
+
+/// [`desktop_config`] saved at two thirds of the screen's size (1080p as 720p),
+/// shrunk on the graphics card. None when this PC cannot.
+fn resized_desktop_config(path: &Path, container: Container) -> Option<OutputConfig> {
+    if !desktop_resize_works() {
+        eprintln!("skipped: no GPU resize of the screen capture here");
+        return None;
+    }
+    let mut cfg = desktop_config(path, container)?;
+    cfg.video.output_width = cfg.video.base_width * 2 / 3 / 2 * 2;
+    cfg.video.output_height = cfg.video.base_height * 2 / 3 / 2 * 2;
+    Some(cfg)
+}
+
+#[test]
+fn desktop_capture_records_smaller_than_the_screen() {
+    let _turn = one_screen_capture_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("small.mov");
+    let Some(mut cfg) = resized_desktop_config(&path, Container::Mov) else { return };
+    cfg.audio_tracks = vec!["Mix".into(), "Mic".into()];
+    let (w, h) = (cfg.video.output_width, cfg.video.output_height);
+    let out = Output::start(cfg).unwrap();
+    assert!(!out.wants_frames());
+    feed(3.0, |_| {}, |a| {
+        out.push_audio(a);
+        out.push_audio_track(1, a);
+    });
+    assert!(out.stats().error.is_none(), "{:?}", out.stats().error);
+    out.stop().unwrap();
+    assert_eq!(video_info(&path), format!("h264,{w},{h},tv,smpte170m"));
+    check_media(&path, 3.0, 0.4);
+}
+
+#[test]
+fn desktop_capture_replay_buffer_smaller_than_the_screen() {
+    let _turn = one_screen_capture_at_a_time();
+    let dir = tempfile::tempdir().unwrap();
+    let Some(cfg) = resized_desktop_config(&dir.path().join("x"), Container::Mkv) else { return };
+    let (w, h) = (cfg.video.output_width, cfg.video.output_height);
+    let rb = ReplayBuffer::start(cfg, 4).unwrap();
+    feed(5.0, |_| {}, |a| rb.push_audio(a));
+    let path = dir.path().join("replay.mp4");
+    rb.save(&path).unwrap();
+    rb.stop().unwrap();
+    assert!(video_info(&path).starts_with(&format!("h264,{w},{h},tv,")), "{}", video_info(&path));
+    check_media(&path, 4.5, 1.6);
 }
 
 #[test]

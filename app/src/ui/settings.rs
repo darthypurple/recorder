@@ -369,10 +369,11 @@ impl RecorderApp {
         ui.indent("gpu_capture_note", |ui| {
             ui.label(
                 RichText::new(
-                    "When your scene is one whole screen recorded at full size with an NVIDIA \
-                     (NVENC) encoder, the graphics card records it directly, like the NVIDIA App \
-                     does, so games lose almost no FPS. Overlays, cropping or a smaller output \
-                     size use the normal path.",
+                    "When your scene is one whole screen and you record with an NVIDIA (NVENC) \
+                     encoder, the graphics card records it directly, like the NVIDIA App does, so \
+                     games lose almost no FPS. A smaller output size of the same shape (1080p \
+                     saved as 720p) is shrunk on the graphics card too. Overlays, cropping or an \
+                     output of another shape use the normal path.",
                 )
                 .weak()
                 .small(),

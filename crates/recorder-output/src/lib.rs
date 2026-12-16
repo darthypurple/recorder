@@ -50,8 +50,9 @@ pub enum VideoInput {
     Frames,
     /// ffmpeg captures a whole monitor itself on the graphics card (Windows Desktop
     /// Duplication) and hands it straight to NVENC, so the picture never passes
-    /// through the CPU. NVENC recordings and replay buffers only, and the output
-    /// size must be the monitor's size. `output_index` is the monitor's output on the
+    /// through the CPU. NVENC recordings and replay buffers only, and the canvas
+    /// must be the monitor's size; a smaller output size is resized on the
+    /// graphics card (check [`desktop_resize_works`]). `output_index` is the monitor's output on the
     /// default graphics adapter (see `recorder_capture::gpu_output`). Check
     /// [`desktop_capture_works`] first.
     Desktop { output_index: u32, show_cursor: bool },
@@ -131,6 +132,10 @@ impl Plan {
         self.cfg.video_input != VideoInput::Frames
     }
 
+    fn frames(&self) -> args::Frames {
+        args::Frames::of(&self.cfg.video, &self.cfg.video_input)
+    }
+
     /// Start ffmpeg writing to `file` (or to the stream URL).
     fn spawn(&self, file: Option<&Path>) -> Result<Pipeline> {
         let cfg = &self.cfg;
@@ -150,10 +155,10 @@ impl Plan {
                 (Purpose::Stream, args::stream_muxer_args(url), url.clone())
             }
         };
-        let desktop = self.desktop();
-        Pipeline::spawn(&cfg.video, cfg.audio, self.names.len(), desktop, |audio_urls| {
+        let frames = self.frames();
+        Pipeline::spawn(&cfg.video, cfg.audio, self.names.len(), frames.desktop(), |audio_urls| {
             let mut a = args::input_args(&cfg.video, &cfg.video_input, cfg.audio, codec, audio_urls);
-            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose, desktop));
+            a.extend(args::video_args(&cfg.encoder, codec, cfg.video.fps, purpose, frames));
             a.extend(args::audio_args(&cfg.encoder));
             a.extend(args::audio_track_metadata_args(&self.names, self.mp4_like));
             a.extend(muxer);
@@ -462,7 +467,7 @@ pub fn encoder_works(enc: VideoEncoder) -> bool {
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
         .args(args::pre_input_args(codec))
         .args(["-f", "lavfi", "-i", "color=c=black:s=320x240:r=30", "-frames:v", "10"])
-        .args(args::video_args(&settings, codec, 30, Purpose::Record, false))
+        .args(args::video_args(&settings, codec, 30, Purpose::Record, args::Frames::Piped))
         .args(["-f", "null", "-"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -531,6 +536,32 @@ pub fn desktop_capture_works() -> bool {
             .stderr(std::process::Stdio::null());
         let works = run_with_timeout(cmd, Duration::from_secs(10));
         log::info!("GPU screen capture for NVENC {}", if works { "available" } else { "unavailable" });
+        works
+    })
+}
+
+/// Whether ffmpeg can also shrink that GPU screen capture on the graphics card
+/// (CUDA) for a recording smaller than the screen. Tested once, like
+/// [`desktop_capture_works`].
+pub fn desktop_resize_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        if !desktop_capture_works() {
+            return false;
+        }
+        let mut cmd = pipeline::ffmpeg_command();
+        cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(args::desktop_resize_device_args())
+            .args(["-f", "lavfi", "-i"])
+            .arg(args::desktop_capture_source(0, 30, false))
+            .args(["-frames:v", "3", "-vf"])
+            .arg(args::desktop_resize_filter(640, 360))
+            .args(["-c:v", "h264_nvenc", "-f", "null", "-"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let works = run_with_timeout(cmd, Duration::from_secs(10));
+        log::info!("GPU screen capture at a smaller size {}", if works { "available (CUDA)" } else { "unavailable" });
         works
     })
 }

@@ -73,11 +73,58 @@ pub(crate) fn nvenc_input_args(gpu: bool) -> &'static [&'static str] {
     }
 }
 
+/// Labels for limited-range BT.601, the video colours NVENC and `scale_cuda`
+/// convert screen pictures to.
+const BT601_LABELS: &str = "setparams=range=tv:colorspace=smpte170m:color_primaries=smpte170m:color_trc=smpte170m";
+
 /// Frames captured on the graphics card (`ddagrab`) go to NVENC as they are; it
 /// converts them to limited-range BT.601 itself. The frames say "full-range RGB",
 /// which would end up in the file's labels, so they are relabelled to match.
-pub(crate) const DESKTOP_NVENC_ARGS: &[&str] =
-    &["-vf", "setparams=range=tv:colorspace=smpte170m:color_primaries=smpte170m:color_trc=smpte170m"];
+pub(crate) const DESKTOP_NVENC_ARGS: &[&str] = &["-vf", BT601_LABELS];
+
+/// The CUDA device a resized screen capture uses (see [`Frames::DesktopResized`]).
+const CUDA_DEVICE: &str = "hug_cuda";
+
+/// Global options that give a resized screen capture its CUDA device.
+pub(crate) fn desktop_resize_device_args() -> [String; 4] {
+    ["-init_hw_device".into(), format!("cuda={CUDA_DEVICE}"), "-filter_hw_device".into(), CUDA_DEVICE.into()]
+}
+
+/// Shrinks a screen captured on the graphics card to `width`x`height` and turns
+/// it into video colours on the graphics card (CUDA). ffmpeg's Direct3D
+/// resize (`scale_d3d11`) cannot create its pictures here, so each frame is
+/// copied once to memory and straight back onto the card for CUDA; the CPU
+/// does no per-pixel work, which keeps this far cheaper than the compositor.
+pub(crate) fn desktop_resize_filter(width: u32, height: u32) -> String {
+    format!("hwdownload,format=bgra,hwupload,scale_cuda={width}:{height}:format=nv12:interp_algo=lanczos,{BT601_LABELS}")
+}
+
+/// Where an output's frames come from, as far as its ffmpeg command is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Frames {
+    /// Raw pictures piped in from the compositor.
+    Piped,
+    /// ffmpeg's own GPU screen capture, at the screen's size.
+    Desktop,
+    /// ffmpeg's own GPU screen capture, shrunk on the graphics card to this size.
+    DesktopResized(u32, u32),
+}
+
+impl Frames {
+    pub(crate) fn of(video: &VideoSettings, input: &VideoInput) -> Self {
+        match input {
+            VideoInput::Frames => Frames::Piped,
+            VideoInput::Desktop { .. } if (video.base_width, video.base_height) == (video.output_width, video.output_height) => {
+                Frames::Desktop
+            }
+            VideoInput::Desktop { .. } => Frames::DesktopResized(video.output_width, video.output_height),
+        }
+    }
+
+    pub(crate) fn desktop(self) -> bool {
+        self != Frames::Piped
+    }
+}
 
 /// ffmpeg's own GPU screen capture of Desktop Duplication output `index`.
 pub(crate) fn desktop_capture_source(index: u32, fps: u32, show_cursor: bool) -> String {
@@ -89,8 +136,8 @@ fn k(kbps: u32) -> String {
 }
 
 /// Video encoder options (codec, rate control, preset, GOP, pixel format).
-/// `desktop`: the frames come from ffmpeg's GPU screen capture (NVENC only).
-pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: Purpose, desktop: bool) -> Vec<String> {
+/// `frames`: where the pictures come from (screen capture is NVENC only).
+pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: Purpose, frames: Frames) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
     let br = enc.bitrate_kbps.max(100);
@@ -133,10 +180,10 @@ pub(crate) fn video_args(enc: &EncoderSettings, codec: &str, fps: u32, purpose: 
                     push(&["-rc", "vbr", "-b:v", &k(br), "-maxrate", &k(br * 3 / 2), "-bufsize", &k(br * 2)])
                 }
             }
-            if desktop {
-                push(DESKTOP_NVENC_ARGS);
-            } else {
-                push(nvenc_input_args(crate::gpu_colour_conversion()));
+            match frames {
+                Frames::Piped => push(nvenc_input_args(crate::gpu_colour_conversion())),
+                Frames::Desktop => push(DESKTOP_NVENC_ARGS),
+                Frames::DesktopResized(w, h) => push(&["-vf", &desktop_resize_filter(w, h)]),
             }
         }
         c if c.ends_with("_qsv") => {
@@ -267,6 +314,9 @@ pub(crate) fn input_args(
             ]);
         }
         VideoInput::Desktop { output_index, show_cursor } => {
+            if matches!(Frames::of(video, input), Frames::DesktopResized(..)) {
+                a.extend(desktop_resize_device_args());
+            }
             let src = desktop_capture_source(*output_index, video.fps, *show_cursor);
             a.extend(["-f".to_string(), "lavfi".into(), "-i".into(), src]);
         }
@@ -334,7 +384,7 @@ mod tests {
     #[test]
     fn x264_quality_record() {
         let enc = EncoderSettings::default();
-        let a = video_args(&enc, "libx264", 30, Purpose::Record, false);
+        let a = video_args(&enc, "libx264", 30, Purpose::Record, Frames::Piped);
         assert!(has_pair(&a, "-c:v", "libx264"));
         assert!(has_pair(&a, "-preset", "veryfast"));
         assert!(has_pair(&a, "-crf", "20"));
@@ -346,7 +396,7 @@ mod tests {
     #[test]
     fn x264_cbr_stream() {
         let enc = EncoderSettings { rate_control: RateControl::Cbr, bitrate_kbps: 4500, ..Default::default() };
-        let a = video_args(&enc, "libx264", 60, Purpose::Stream, false);
+        let a = video_args(&enc, "libx264", 60, Purpose::Stream, Frames::Piped);
         assert!(has_pair(&a, "-b:v", "4500k"));
         assert!(has_pair(&a, "-maxrate", "4500k"));
         assert!(has_pair(&a, "-bufsize", "9000k"));
@@ -357,20 +407,20 @@ mod tests {
     #[test]
     fn hardware_and_av1() {
         let enc = EncoderSettings::default();
-        let v = video_args(&enc, "h264_vaapi", 30, Purpose::Record, false);
+        let v = video_args(&enc, "h264_vaapi", 30, Purpose::Record, Frames::Piped);
         assert!(has_pair(&v, "-vf", "format=nv12,hwupload"));
         assert!(has_pair(&v, "-qp", "20"));
         assert_eq!(pre_input_args("h264_vaapi")[0], "-vaapi_device");
         assert!(pre_input_args("libx264").is_empty());
         assert!(has_pair(&nvenc_input_args(true).iter().map(|s| s.to_string()).collect::<Vec<_>>(), "-vf", "hwupload_cuda,scale_cuda=format=nv12"));
         assert!(has_pair(&nvenc_input_args(false).iter().map(|s| s.to_string()).collect::<Vec<_>>(), "-pix_fmt", "yuv420p"));
-        let n = video_args(&enc, "hevc_nvenc", 30, Purpose::Record, false);
+        let n = video_args(&enc, "hevc_nvenc", 30, Purpose::Record, Frames::Piped);
         assert!(has_pair(&n, "-preset", "p4"));
         assert!(has_pair(&n, "-cq", "20"));
-        let s = video_args(&enc, "libsvtav1", 30, Purpose::Record, false);
+        let s = video_args(&enc, "libsvtav1", 30, Purpose::Record, Frames::Piped);
         assert!(has_pair(&s, "-preset", "8"));
         assert!(has_pair(&s, "-crf", "20"));
-        let r = video_args(&enc, "libx264", 30, Purpose::Replay, false);
+        let r = video_args(&enc, "libx264", 30, Purpose::Replay, Frames::Piped);
         assert!(has_pair(&r, "-force_key_frames", "expr:gte(t,n_forced*2)"));
     }
 
@@ -386,9 +436,36 @@ mod tests {
         assert!(!a.iter().any(|x| x == "-nostdin"), "stopped with q on stdin");
 
         let enc = EncoderSettings::default();
-        let n = video_args(&enc, "h264_nvenc", 60, Purpose::Record, true);
+        let n = video_args(&enc, "h264_nvenc", 60, Purpose::Record, Frames::Desktop);
         assert!(has_pair(&n, "-vf", DESKTOP_NVENC_ARGS[1]));
         assert!(!n.iter().any(|x| x.contains("hwupload") || x == "-pix_fmt"), "{n:?}");
+    }
+
+    #[test]
+    fn desktop_capture_resized_on_the_gpu() {
+        let v = VideoSettings {
+            base_width: 1920,
+            base_height: 1080,
+            output_width: 1280,
+            output_height: 720,
+            fps: 60,
+        };
+        let input = VideoInput::Desktop { output_index: 0, show_cursor: true };
+        assert_eq!(Frames::of(&v, &input), Frames::DesktopResized(1280, 720));
+        assert_eq!(Frames::of(&v, &VideoInput::Frames), Frames::Piped);
+        let full = VideoSettings { output_width: 1920, output_height: 1080, ..v.clone() };
+        assert_eq!(Frames::of(&full, &input), Frames::Desktop);
+
+        let a = input_args(&v, &input, AudioFormat::default(), "h264_nvenc", &[]);
+        let dev = a.iter().position(|x| x == "-init_hw_device").expect("a CUDA device");
+        assert!(dev < a.iter().position(|x| x == "-i").unwrap(), "the device comes before the input");
+        assert!(has_pair(&a, "-filter_hw_device", CUDA_DEVICE));
+        assert!(!input_args(&full, &input, AudioFormat::default(), "h264_nvenc", &[]).iter().any(|x| x == "-init_hw_device"));
+
+        let n = video_args(&EncoderSettings::default(), "h264_nvenc", 60, Purpose::Record, Frames::DesktopResized(1280, 720));
+        let vf = &n[n.iter().position(|x| x == "-vf").unwrap() + 1];
+        assert!(vf.starts_with("hwdownload,format=bgra,hwupload,scale_cuda=1280:720:format=nv12"), "{vf}");
+        assert!(vf.ends_with(BT601_LABELS), "labelled as the colours it holds: {vf}");
     }
 
     #[test]

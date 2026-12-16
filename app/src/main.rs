@@ -61,6 +61,7 @@ fn main() -> eframe::Result {
         recorder_output::gpu_colour_conversion();
         // Likewise whether recordings can capture the screen on the graphics card.
         recorder_output::desktop_capture_works();
+        recorder_output::desktop_resize_works();
     });
 
     let options = eframe::NativeOptions {

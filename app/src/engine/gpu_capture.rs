@@ -2,8 +2,9 @@
 //! monitor, ffmpeg captures that monitor itself on the graphics card and hands
 //! it straight to NVENC, the way NVIDIA's and AMD's own recorders do. The
 //! picture never passes through the CPU, so recording costs a game almost
-//! nothing. Anything else (overlays, several sources, a scaled output size)
-//! is recorded through the compositor as before.
+//! nothing. A smaller output size (say a 1080p screen saved as 720p) is
+//! shrunk on the graphics card too. Anything else (overlays, several sources,
+//! an output of another shape) is recorded through the compositor as before.
 
 use recorder_capture::GpuOutput;
 use recorder_core::{Crop, SceneCollection, Settings, SourceKind, VideoEncoder};
@@ -13,15 +14,26 @@ use recorder_output::VideoInput;
 pub fn choose(settings: &Settings, collection: &SceneCollection) -> VideoInput {
     let v = &settings.video;
     let nvenc = matches!(settings.recording.encoder.encoder, VideoEncoder::NvencH264 | VideoEncoder::NvencHevc);
-    // ffmpeg cannot scale these frames on the graphics card, so the recording
-    // must be at the canvas size.
-    if !settings.recording.gpu_capture || !nvenc || (v.base_width, v.base_height) != (v.output_width, v.output_height) {
+    if !settings.recording.gpu_capture || !nvenc {
+        return VideoInput::Frames;
+    }
+    let resized = (v.base_width, v.base_height) != (v.output_width, v.output_height);
+    if resized && !(same_shape((v.base_width, v.base_height), (v.output_width, v.output_height)) && recorder_output::desktop_resize_works()) {
         return VideoInput::Frames;
     }
     match whole_monitor(collection, (v.base_width, v.base_height), recorder_capture::gpu_output) {
         Some(input) if recorder_output::desktop_capture_works() => input,
         _ => VideoInput::Frames,
     }
+}
+
+/// Whether `output` is `canvas` shrunk evenly (within 1%, so 1366x768 counts
+/// as 16:9), with the even sides video needs. The compositor handles other
+/// shapes.
+fn same_shape(canvas: (u32, u32), output: (u32, u32)) -> bool {
+    let (cw, ch) = (u64::from(canvas.0), u64::from(canvas.1));
+    let (ow, oh) = (u64::from(output.0), u64::from(output.1));
+    ow > 0 && oh > 0 && ow <= cw && oh <= ch && ow % 2 == 0 && oh % 2 == 0 && (ow * ch).abs_diff(oh * cw) * 100 <= ow * ch
 }
 
 /// The program scene shows exactly one monitor, untouched and filling the
@@ -103,6 +115,17 @@ mod tests {
         // The cursor setting is passed on.
         c.sources[0].kind = SourceKind::Display { monitor: None, show_cursor: false };
         assert_eq!(whole_monitor(&c, HD, monitor), Some(VideoInput::Desktop { output_index: 0, show_cursor: false }));
+    }
+
+    #[test]
+    fn smaller_outputs_of_the_same_shape_can_be_resized_on_the_gpu() {
+        assert!(same_shape(HD, (1280, 720)));
+        assert!(same_shape(HD, (1366, 768)), "close enough to 16:9");
+        assert!(same_shape((2560, 1440), (1920, 1080)));
+        assert!(!same_shape(HD, (1280, 1024)), "another shape");
+        assert!(!same_shape((1280, 720), HD), "bigger than the screen");
+        assert!(!same_shape(HD, (853, 480)), "odd width");
+        assert!(!same_shape(HD, (0, 0)));
     }
 
     #[test]

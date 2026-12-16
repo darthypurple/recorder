@@ -16,7 +16,7 @@ other, except `app` which depends on everything. **Do not change
 `recorder-core` signatures**; if you need something, add it inside your own crate.
 
 Platform: **Linux and Windows** are both first-class. Linux: Wayland + X11, PipeWire/PulseAudio/ALSA.
-Windows: DXGI Desktop Duplication (screens; GDI as a fallback and for windows), ffmpeg `ddagrab` for fast GPU recording, WASAPI (incl. loopback), SMTC for media sessions.
+Windows: DXGI Desktop Duplication (screens; GDI as a fallback and for windows), ffmpeg `ddagrab` for fast GPU recording (with `scale_cuda` for smaller outputs), WASAPI (incl. loopback), SMTC for media sessions.
 Gate platform code with `#[cfg(target_os = ...)]` and platform deps with
 `[target.'cfg(...)'.dependencies]`. CI builds both (`.github/workflows/ci.yml`);
 locally `cargo check --target x86_64-pc-windows-gnu` cross-checks Windows.

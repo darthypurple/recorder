@@ -47,9 +47,10 @@ impl Bubble {
         }
     }
 
-    /// Whether the box gets a glass background (the record button floats).
+    /// Whether the box gets a glass background (the record button floats;
+    /// the logo is its own tile).
     pub fn framed(self) -> bool {
-        self != Bubble::Record
+        !matches!(self, Bubble::Record | Bubble::Logo)
     }
 
     /// Default spot: the classic layout (centre column with the preview,
@@ -79,7 +80,7 @@ impl Bubble {
         let centred = |y: f32, w: f32, h: f32| Rect::from_min_size(pos2(cx - w / 2.0, y), vec2(w, h));
         let devices = centred(preview.bottom() + 12.0, (main.width() - 40.0).min(420.0), DEVICES_H);
         match self {
-            Bubble::Logo => centred(page.top() + 6.0, 190.0, 56.0),
+            Bubble::Logo => centred(page.top() + 8.0, 52.0, 52.0),
             Bubble::Preview => preview,
             Bubble::Devices => devices,
             Bubble::Record => centred(devices.bottom() + 10.0, 280.0, RECORD_H),
@@ -91,7 +92,7 @@ impl Bubble {
 
     fn min_size(self) -> Vec2 {
         match self {
-            Bubble::Logo => vec2(110.0, 44.0),
+            Bubble::Logo => vec2(32.0, 32.0),
             Bubble::Preview => vec2(240.0, 150.0),
             Bubble::Devices => vec2(220.0, 120.0),
             Bubble::Record => vec2(220.0, 80.0),

@@ -375,8 +375,8 @@ pub fn page(ui: &mut egui::Ui, perf: &mut Perf, v: &VideoInfo) {
                 let skip_pct = if v.total > 0 { v.skipped as f64 * 100.0 / v.total as f64 } else { 0.0 };
                 row(ui, "Skipped (lag)", &format!("{} ({skip_pct:.1}%)", v.skipped))
                     .on_hover_text("Frames repeated because the PC could not build them in time");
-                row(ui, "Canvas", &format!("{}Ã—{}", v.canvas.0, v.canvas.1));
-                row(ui, "Recorded at", &format!("{}Ã—{}", v.output.0, v.output.1));
+                row(ui, "Canvas", &format!("{}×{}", v.canvas.0, v.canvas.1));
+                row(ui, "Recorded at", &format!("{}×{}", v.output.0, v.output.1));
                 row(ui, "Encoder", v.encoder);
         })));
 

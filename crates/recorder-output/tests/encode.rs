@@ -77,6 +77,42 @@ fn ffprobe(path: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// The names of an MP4/MOV file's top-level boxes, in order.
+fn top_level_boxes(path: &Path) -> Vec<String> {
+    let data = std::fs::read(path).unwrap();
+    let mut names = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= data.len() {
+        let mut size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        names.push(String::from_utf8_lossy(&data[at + 4..at + 8]).into_owned());
+        if size == 1 {
+            size = u64::from_be_bytes(data[at + 8..at + 16].try_into().unwrap()) as usize;
+        }
+        if size < 8 {
+            break;
+        }
+        at += size;
+    }
+    names
+}
+
+/// A stopped MP4/MOV recording is an ordinary file with its index first, so
+/// players can skip through it (it is written fragmented while recording).
+fn assert_seekable(path: &Path) {
+    let boxes = top_level_boxes(path);
+    assert!(!boxes.iter().any(|b| b == "moof"), "still fragmented: {boxes:?}");
+    let moov = boxes.iter().position(|b| b == "moov").expect("an index (moov)");
+    let mdat = boxes.iter().position(|b| b == "mdat").expect("media data (mdat)");
+    assert!(moov < mdat, "index after the media: {boxes:?}");
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("indexing"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+}
+
 fn check_media(path: &Path, expect_secs: f64, tol: f64) {
     let codecs = ffprobe(path, &["-show_entries", "stream=codec_type", "-of", "csv=p=0"]);
     assert!(codecs.lines().any(|l| l == "video"), "no video stream in {codecs:?}");
@@ -124,6 +160,7 @@ fn records_mp4_with_pause() {
     }
     out.stop().unwrap();
     check_media(&path, 2.0, 0.2);
+    assert_seekable(&path);
 }
 
 #[test]
@@ -223,6 +260,9 @@ fn record_tracks(container: Container, ext: &str) {
     assert!(stats.error.is_none(), "{:?}", stats.error);
     out.stop().unwrap();
     check_media(&path, 2.0, 0.2);
+    if container != Container::Mkv {
+        assert_seekable(&path);
+    }
     let tracks = audio_tracks(&path);
     eprintln!("{ext} tracks: {tracks:?}");
     assert_eq!(tracks.len(), 3, "{tracks:?}");
@@ -476,6 +516,9 @@ fn desktop_capture_records_smaller_than_the_screen() {
     assert!(out.stats().error.is_none(), "{:?}", out.stats().error);
     out.stop().unwrap();
     assert_eq!(video_info(&path), format!("h264,{w},{h},tv,smpte170m"));
+    assert_seekable(&path);
+    let names: Vec<_> = audio_tracks(&path).into_iter().map(|t| t.1).collect();
+    assert_eq!(names, ["Mix", "Mic"], "track names kept");
     // Windows Graphics Capture sends its first picture when the screen next
     // changes, which on a still test screen can take up to a second (a game
     // changes it every frame). The recording starts with that picture.

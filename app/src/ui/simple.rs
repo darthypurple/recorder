@@ -489,10 +489,12 @@ impl RecorderApp {
         if !fresh {
             self.simple.disk = Some((Instant::now(), disk_free(&dir)));
         }
+        // While recording, what the recording gets; otherwise what is being
+        // drawn on purpose (fewer in the background).
+        let recording = st.recording.is_some() && !st.recording_paused;
         super::perf::VideoInfo {
-            fps: st.fps,
-            // What is being drawn on purpose (fewer in the background).
-            target_fps: if st.fps_target > 0 { st.fps_target } else { v.fps },
+            fps: if recording { self.rec_rate.rate.unwrap_or(v.fps as f32) } else { st.fps },
+            target_fps: if recording || st.fps_target == 0 { v.fps } else { st.fps_target },
             render_ms: st.render_ms,
             skipped: st.skipped_frames,
             total: st.total_frames,

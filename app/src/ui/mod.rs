@@ -64,6 +64,49 @@ pub struct RenameDialog {
     pub focus: bool,
 }
 
+/// Measures a recording's frames a second from its growing frame count.
+///
+/// ffmpeg reports its count about twice a second, so the rate is taken between
+/// the moments the count changed, over at least two seconds.
+#[derive(Default)]
+pub struct RateMeter {
+    /// The count and when it last changed.
+    last: Option<(Instant, u64)>,
+    /// The start of the current measurement.
+    from: Option<(Instant, u64)>,
+    pub rate: Option<f32>,
+}
+
+impl RateMeter {
+    const WINDOW: Duration = Duration::from_secs(2);
+
+    /// `frames` is None while nothing is recording (or it is paused).
+    pub fn update(&mut self, frames: Option<u64>, now: Instant) {
+        let Some(n) = frames else {
+            *self = Self::default();
+            return;
+        };
+        match self.last {
+            Some((_, f)) if n == f => return,
+            Some((_, f)) if n < f => {
+                *self = Self::default();
+            }
+            _ => {}
+        }
+        self.last = Some((now, n));
+        match self.from {
+            None => self.from = Some((now, n)),
+            Some((t, f)) => {
+                let dt = now.duration_since(t);
+                if dt >= Self::WINDOW {
+                    self.rate = Some((n - f) as f32 / dt.as_secs_f32());
+                    self.from = Some((now, n));
+                }
+            }
+        }
+    }
+}
+
 pub struct RecorderApp {
     pub settings: Settings,
     pub collection: SceneCollection,
@@ -73,6 +116,8 @@ pub struct RecorderApp {
 
     /// Refreshed at the start of every frame.
     pub status: EngineStatus,
+    /// Frames a second the running recording gets.
+    pub rec_rate: RateMeter,
     pub frames: Frames,
 
     // Change tracking / undo.
@@ -174,6 +219,7 @@ impl RecorderApp {
             music,
             devices,
             status: EngineStatus::default(),
+            rec_rate: RateMeter::default(),
             frames: Frames::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -449,6 +495,8 @@ impl RecorderApp {
 
     fn refresh_engine_state(&mut self, ctx: &egui::Context) {
         self.status = self.engine.status();
+        let counting = self.status.recording.as_ref().filter(|_| !self.status.recording_paused);
+        self.rec_rate.update(counting.map(|r| r.frames), Instant::now());
         self.frames = self.engine.frames();
         for ev in self.engine.poll_events() {
             self.toast(ev.level, ev.text);
@@ -1170,5 +1218,34 @@ impl RecorderApp {
                 _ => widgets::dock(ui, rect, "Controls", |ui| self.controls_dock(ui)),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RateMeter;
+    use std::time::{Duration, Instant};
+
+    /// ffmpeg reports its frame count twice a second; the meter reads it every
+    /// UI frame and must show the real rate, not the jitter between reports.
+    #[test]
+    fn rate_meter_measures_between_reports() {
+        let t0 = Instant::now();
+        let mut m = RateMeter::default();
+        let mut shown = Vec::new();
+        for ms in (0..6000u64).step_by(16) {
+            // Counts as ffmpeg reports them: 30 frames per half second, 60 fps.
+            let reported = ms / 500 * 30;
+            m.update(Some(reported), t0 + Duration::from_millis(ms));
+            if let Some(r) = m.rate {
+                shown.push(r);
+            }
+        }
+        assert!(!shown.is_empty());
+        for r in shown {
+            assert!((r - 60.0).abs() < 0.5, "{r}");
+        }
+        m.update(None, t0 + Duration::from_secs(7));
+        assert_eq!(m.rate, None, "cleared when the recording stops");
     }
 }

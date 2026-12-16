@@ -5,6 +5,7 @@ use std::time::Duration;
 use egui::RichText;
 
 use super::{theme, RecorderApp};
+use crate::engine::BACKGROUND_PREVIEW_FPS;
 
 pub fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
@@ -33,7 +34,22 @@ impl RecorderApp {
                 } else {
                     ui.visuals().text_color()
                 };
-                if aim > 0 && aim < target {
+                let recording = st.recording.is_some() && !st.recording_paused;
+                if recording {
+                    // What the recording gets: the preview may be drawn slower.
+                    match self.rec_rate.rate {
+                        Some(rate) => {
+                            let color = if rate + 2.0 < target as f32 { theme::WARN } else { ui.visuals().text_color() };
+                            ui.label(RichText::new(format!("{rate:.0} / {target} fps")).monospace().color(color))
+                        }
+                        None => ui.label(RichText::new(format!("… / {target} fps")).monospace().weak()),
+                    }
+                    .on_hover_text(format!(
+                        "Frames a second going into the recording. While you play, Hug UI's own preview is drawn \
+                         only {} times a second to leave the computer to your game; that doesn't affect the recording.",
+                        BACKGROUND_PREVIEW_FPS
+                    ));
+                } else if aim > 0 && aim < target {
                     ui.label(RichText::new(format!("{:.2} / {aim} fps · background", st.fps)).monospace().color(fps_color))
                         .on_hover_text(format!(
                             "Hug UI isn't the active window, so its preview is drawn {aim} times a second to leave \

@@ -10,6 +10,9 @@ repository.workspace = true
 name = "recorder"
 path = "src/main.rs"
 
+[build-dependencies]
+winresource = "0.1"
+
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 recorder-core.workspace = true

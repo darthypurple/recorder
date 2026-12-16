@@ -171,11 +171,10 @@ pub fn set_advanced(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_persisted(egui::Id::unique(ADVANCED), on));
 }
 
-/// Wordmark: "ℍ𝕦𝕘 𝕌𝕀" in white double-struck letters, fitted inside `rect`.
-/// It ships as a picture (rendered at 4x from Cambria Math) so it looks the
-/// same on every system.
+/// The white "H" mark (the app icon's letter, without its tile), fitted
+/// inside `rect`, with a soft shadow so it reads on bright backgrounds too.
 fn logo_in(ui: &mut egui::Ui, rect: Rect) {
-    const PNG: &[u8] = include_bytes!("../../assets/brand/hug-ui-logo.png");
+    const PNG: &[u8] = include_bytes!("../../assets/brand/hug-h-mark.png");
     let ctx = ui.ctx().clone();
     let id = egui::Id::unique("hug_ui_logo_texture");
     let tex = ctx.data_mut(|d| d.get_temp::<Option<egui::TextureHandle>>(id)).unwrap_or_else(|| {
@@ -196,13 +195,15 @@ fn logo_in(ui: &mut egui::Ui, rect: Rect) {
     });
     let p = ui.painter();
     let Some(tex) = tex else {
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, "Hug UI", FontId::proportional(32.0), Color32::WHITE);
+        p.text(rect.center(), egui::Align2::CENTER_CENTER, "H", FontId::proportional(32.0), Color32::WHITE);
         return;
     };
     let img = tex.resolution_vec2();
     let scale = (rect.width() / img.x).min(rect.height() / img.y);
     let r = Rect::from_center_size(rect.center(), img * scale);
-    p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.image(tex.id(), r.translate(vec2(2.0, 3.0)), uv, Color32::from_black_alpha(110));
+    p.image(tex.id(), r, uv, Color32::WHITE);
 }
 
 thread_local! {
@@ -448,9 +449,16 @@ impl RecorderApp {
             self.simple.backdrop.reload();
             ui.close();
         }
-        if ui.radio(gif && !beach, "Animated GIF…").on_hover_text("Pick a GIF to play behind the app").clicked() {
+        if ui
+            .radio(gif && !beach, "Picture or GIF…")
+            .on_hover_text("Pick a picture or an animated GIF to show behind the app")
+            .clicked()
+        {
             ui.close();
-            if let Some(file) = rfd::FileDialog::new().add_filter("GIF", &["gif"]).pick_file() {
+            if let Some(file) = rfd::FileDialog::new()
+                .add_filter("Pictures and GIFs", &["gif", "png", "jpg", "jpeg", "webp", "bmp"])
+                .pick_file()
+            {
                 match super::backdrop::install(&file) {
                     Ok(()) => self.simple.backdrop.reload(),
                     Err(e) => self.toast(
@@ -463,12 +471,12 @@ impl RecorderApp {
         if gif {
             ui.separator();
             let mut dim = super::backdrop::dimmed(ui.ctx());
-            if ui.checkbox(&mut dim, "Dim the GIF").changed() {
+            if ui.checkbox(&mut dim, "Dim the background").changed() {
                 super::backdrop::set_dimmed(ui.ctx(), dim);
             }
         }
         if let Some(e) = &self.simple.backdrop.error {
-            ui.label(RichText::new(format!("GIF failed: {e}")).small().color(theme::WARN));
+            ui.label(RichText::new(format!("Background failed: {e}")).small().color(theme::WARN));
         }
     }
 
@@ -483,7 +491,8 @@ impl RecorderApp {
         }
         super::perf::VideoInfo {
             fps: st.fps,
-            target_fps: v.fps,
+            // What is being drawn on purpose (fewer in the background).
+            target_fps: if st.fps_target > 0 { st.fps_target } else { v.fps },
             render_ms: st.render_ms,
             skipped: st.skipped_frames,
             total: st.total_frames,
@@ -506,9 +515,7 @@ impl RecorderApp {
             rect.y_range(),
             Stroke::new(1.0, Color32::from_white_alpha(22)),
         );
-        ui.add_space(16.0);
-        ui.label(RichText::new("Hug").size(20.0).strong().color(Color32::WHITE));
-        ui.add_space(16.0);
+        ui.add_space(10.0);
         let page = self.simple.page;
         let rec_dot = self.status.recording.is_some().then_some(theme::DANGER);
         if rail_item(ui, Icon::Record, "Record", page == Page::Record, rec_dot).clicked() {
@@ -688,7 +695,7 @@ impl RecorderApp {
                 ui.painter().rect(rect, 12, theme::glass(), stroke, egui::StrokeKind::Inside);
             }
             let pad = match b {
-                Bubble::Logo => vec2(12.0, 6.0),
+                Bubble::Logo => vec2(0.0, 0.0),
                 Bubble::Preview => vec2(8.0, 8.0),
                 Bubble::Record => vec2(0.0, 0.0),
                 _ => vec2(12.0, 10.0),

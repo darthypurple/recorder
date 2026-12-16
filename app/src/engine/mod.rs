@@ -83,6 +83,10 @@ pub struct EngineStatus {
     pub replay_active: bool,
     /// Measured rendered frames per second.
     pub fps: f32,
+    /// Frames a second being drawn on purpose right now: the canvas rate, a
+    /// few for a preview in a window without focus, 0 while nothing needs
+    /// pictures (the window is hidden and nothing records frames).
+    pub fps_target: u32,
     /// Average time to compose + scale one frame.
     pub render_ms: f32,
     /// Frames that had to be duplicated because rendering fell behind.

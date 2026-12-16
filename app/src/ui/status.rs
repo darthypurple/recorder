@@ -25,12 +25,23 @@ impl RecorderApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
                 let target = self.settings.video.fps;
-                let fps_color = if st.fps + 1.0 < target as f32 && st.total_frames > 30 {
+                // Measured against what is being drawn on purpose: a preview in
+                // the background is drawn slowly, and nothing while hidden.
+                let aim = st.fps_target;
+                let fps_color = if st.fps + 1.0 < aim as f32 && st.total_frames > 30 {
                     theme::WARN
                 } else {
                     ui.visuals().text_color()
                 };
-                ui.label(RichText::new(format!("{:.2} / {} fps", st.fps, target)).monospace().color(fps_color));
+                if aim > 0 && aim < target {
+                    ui.label(RichText::new(format!("{:.2} / {aim} fps · background", st.fps)).monospace().color(fps_color))
+                        .on_hover_text(format!(
+                            "Hug UI isn't the active window, so its preview is drawn {aim} times a second to leave \
+                             the computer to your game. Recordings still get all {target} frames a second."
+                        ));
+                } else {
+                    ui.label(RichText::new(format!("{:.2} / {} fps", st.fps, target)).monospace().color(fps_color));
+                }
                 let budget_ms = 1000.0 / target.max(1) as f32;
                 let rcolor = if st.render_ms > budget_ms { theme::DANGER } else { ui.visuals().text_color() };
                 ui.label(RichText::new(format!("Render {:.1} ms", st.render_ms)).monospace().color(rcolor))

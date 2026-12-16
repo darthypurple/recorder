@@ -1,7 +1,9 @@
-//! Animated GIF background. The GIF the user picks is copied to
-//! `<config>/background.gif`; its frames are decoded with ffmpeg on a
-//! background thread and played behind the UI at full brightness, scaled to
-//! cover the window (View → Background → Dim the GIF adds a dark wash).
+//! Background picture: an animated GIF or a still picture (PNG, JPEG, WebP…).
+//! The file the user picks is copied to `<config>/background.gif` whatever
+//! its format (ffmpeg reads it by its content); its frames are decoded with
+//! ffmpeg on a background thread and shown behind the UI at full brightness,
+//! scaled to cover the window (View → Background → Dim the background adds
+//! a dark wash). Small pictures are upscaled carefully to full-screen size.
 //! Out of the box the bundled beach GIF is used; choosing "Night sky"
 //! leaves a `background.night` marker so the painted sky is kept instead.
 
@@ -203,7 +205,7 @@ impl Backdrop {
                             .collect();
                     }
                     Err(e) => {
-                        log::warn!("background GIF: {e}");
+                        log::warn!("background picture: {e}");
                         self.error = Some(e);
                     }
                 }
@@ -245,7 +247,10 @@ impl Backdrop {
         if dimmed(ctx) {
             painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(12, 4, 20, 150));
         }
-        ctx.request_repaint_after(Duration::from_secs_f32(self.frame_time));
+        // A still picture needs no redrawing of its own.
+        if self.frames.len() > 1 {
+            ctx.request_repaint_after(Duration::from_secs_f32(self.frame_time));
+        }
         true
     }
 }
@@ -298,18 +303,15 @@ fn decode(path: &Path, preview: bool) -> Result<Decoded, String> {
         .output()
         .map_err(|e| format!("could not run ffmpeg: {e}"))?;
     let (sw, sh, fps) = parse_stream(&String::from_utf8_lossy(&probe.stderr))
-        .ok_or("ffmpeg could not read the GIF")?;
-    let (w, h) = if preview {
-        (sw as usize, sh as usize)
-    } else {
-        target_size(sw, sh, count_frames(path).unwrap_or(100).max(1) as f32)
-    };
+        .ok_or("ffmpeg could not read the picture")?;
+    let count = if preview { 1 } else { count_frames(path).unwrap_or(100).max(1) };
+    let (w, h) = if preview { (sw as usize, sh as usize) } else { target_size(sw, sh, count as f32) };
     let mut cmd = ffmpeg();
     cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"]).arg(path);
     if preview {
         cmd.args(["-frames:v", "1"]);
     } else {
-        cmd.args(["-vf", &upscale_filter(sw, w, h)]);
+        cmd.args(["-vf", &upscale_filter(sw, w, h, count == 1)]);
     }
     let out = cmd
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
@@ -318,7 +320,7 @@ fn decode(path: &Path, preview: bool) -> Result<Decoded, String> {
     let len = w * h * 4;
     let frames: Vec<Vec<u8>> = out.stdout.chunks_exact(len).map(<[u8]>::to_vec).collect();
     if frames.is_empty() {
-        return Err("the GIF has no frames".into());
+        return Err("the picture has no frames".into());
     }
     let hue = main_hue(&frames[0]);
     Ok(Decoded { preview, hue, w, h, frame_time: 1.0 / fps, frames })
@@ -371,8 +373,17 @@ fn target_size(sw: u32, sh: u32, frames: f32) -> (usize, usize) {
 
 /// GIFs are small and dithered: smooth the dither, upscale with xBR (keeps
 /// cartoon edges crisp), then lanczos to the exact size and a light sharpen.
-fn upscale_filter(src_w: u32, w: usize, h: usize) -> String {
+/// A still picture is upscaled with lanczos, then smoothed with edge-keeping
+/// bilateral filters (they remove dither and compression grain from flat and
+/// graded areas without blurring outlines) and lightly sharpened.
+fn upscale_filter(src_w: u32, w: usize, h: usize, still: bool) -> String {
     let factor = w as f32 / src_w.max(1) as f32;
+    if still && factor > 1.05 {
+        return format!(
+            "format=rgb24,scale={w}:{h}:flags=lanczos+accurate_rnd+full_chroma_int,\
+             bilateral=sigmaS=4:sigmaR=0.1,bilateral=sigmaS=3:sigmaR=0.07,unsharp=7:7:0.5:5:5:0"
+        );
+    }
     let xbr = if factor >= 3.0 {
         "xbr=4,"
     } else if factor >= 1.5 {
@@ -457,8 +468,13 @@ mod tests {
         let (w, h) = target_size(500, 280, 78.0);
         assert!(w < 1920 && w * h * 4 * 78 <= 400 * 1024 * 1024);
         assert_eq!(target_size(3000, 2000, 10.0), (3000, 2000));
-        assert!(upscale_filter(500, 1920, 1078).contains("xbr=4"));
-        assert_eq!(upscale_filter(1920, 1920, 1080), "scale=1920:1080:flags=lanczos");
+        assert!(upscale_filter(500, 1920, 1078, false).contains("xbr=4"));
+        assert_eq!(upscale_filter(1920, 1920, 1080, false), "scale=1920:1080:flags=lanczos");
+        // A small still picture: edge-keeping smoothing, no GIF dither filters.
+        let still = upscale_filter(557, 1920, 1078, true);
+        assert!(still.contains("bilateral") && !still.contains("xbr") && !still.contains("hqdn3d"), "{still}");
+        assert!(!still.contains(char::is_whitespace), "{still}");
+        assert_eq!(upscale_filter(1920, 1920, 1080, true), "scale=1920:1080:flags=lanczos");
     }
 
     #[test]

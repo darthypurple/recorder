@@ -102,6 +102,7 @@ pub fn run(shared: Arc<Shared>) {
     let mut serial: u64 = 0;
     let mut last: Option<LastRender> = None;
     let mut fps_window = (Instant::now(), 0u32);
+    let mut last_want = Want::None;
     let mut render_acc = (Duration::ZERO, 0u32);
     let mut seen: Option<(Arc<SceneCollection>, Arc<recorder_core::Settings>)> = None;
 
@@ -139,9 +140,25 @@ pub fn run(shared: Arc<Shared>) {
         // Sources stop capturing when they're not asked for frames.
         // A preview in a window without focus (a game is being played) is
         // drawn a few times a second unless an output takes every frame.
-        let skip = match shared.frames_wanted() {
+        let want = shared.frames_wanted();
+        let step = (fps / BACKGROUND_PREVIEW_FPS).max(1);
+        if want != last_want {
+            last_want = want;
+            let mut st = shared.status.lock();
+            st.fps_target = match want {
+                Want::None => 0,
+                Want::Preview => fps / step,
+                Want::Every => fps,
+            };
+            if want == Want::None {
+                st.fps = 0.0;
+            }
+            // Measure the new rate from now on.
+            fps_window = (Instant::now(), 0);
+        }
+        let skip = match want {
             Want::None => true,
-            Want::Preview => !k.is_multiple_of(u64::from((fps / BACKGROUND_PREVIEW_FPS).max(1))),
+            Want::Preview => !k.is_multiple_of(u64::from(step)),
             Want::Every => false,
         };
         if skip {
